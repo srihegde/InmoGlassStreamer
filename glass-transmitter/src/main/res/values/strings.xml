@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">InmoGlassStreamer</string>
+    <string name="permissions_denied">Camera and microphone access are required to stream.</string>
+    <string name="no_camera">No camera found on this device.</string>
+    <string name="camera_start_failed">Could not start the camera preview.</string>
+</resources>
