@@ -6,10 +6,13 @@
     android:background="@android:color/black"
     tools:context=".MainActivity">
 
-    <org.webrtc.SurfaceViewRenderer
+    <!-- Sizes itself to the video's shape, so the picture keeps its proportions and the black
+         background shows around it. -->
+    <com.example.inmoglassstreamer.VideoSurfaceView
         android:id="@+id/video"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
         android:keepScreenOn="true" />
 
 </FrameLayout>

@@ -4,10 +4,10 @@
     <selectionStates>
       <SelectionState runConfigName="glass-transmitter">
         <option name="selectionMode" value="DROPDOWN" />
-        <DropdownSelection timestamp="2026-09-12T00:00:00.357548Z">
+        <DropdownSelection timestamp="2026-09-17T14:49:11.962293Z">
           <Target type="DEFAULT_BOOT">
             <handle>
-              <DeviceId pluginId="LocalEmulator" identifier="path=/Users/hegde51/.android/avd/Glass_Webcam_API_36.avd" />
+              <DeviceId pluginId="PhysicalDevice" identifier="serial=YM00DEC8P06379" />
             </handle>
           </Target>
         </DropdownSelection>
@@ -15,10 +15,10 @@
       </SelectionState>
       <SelectionState runConfigName="phone-receiver">
         <option name="selectionMode" value="DROPDOWN" />
-        <DropdownSelection timestamp="2026-09-12T00:02:46.577927Z">
+        <DropdownSelection timestamp="2026-09-16T21:37:46.250454Z">
           <Target type="DEFAULT_BOOT">
             <handle>
-              <DeviceId pluginId="PhysicalDevice" identifier="serial=45221JEKB01860" />
+              <DeviceId pluginId="LocalEmulator" identifier="path=/Users/hegde51/.android/avd/Phone_Receiver_API_36.avd" />
             </handle>
           </Target>
         </DropdownSelection>

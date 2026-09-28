@@ -1,0 +1,27 @@
+package com.example.streamcore
+
+import java.util.UUID
+
+/** Everything the glasses and the phone must agree on to talk to each other. */
+object StreamProtocol {
+
+    /** Bluetooth service the phone advertises and the glasses connect to. */
+    val SERVICE_UUID: UUID = UUID.fromString("d372c79d-06e6-40c9-b8d1-64fe70e6e4d8")
+    const val SERVICE_NAME = "InmoGlassStreamer"
+
+    /** Bumped whenever the wire format changes, so mismatched app builds refuse each other. */
+    const val VERSION = 1
+
+    /** Largest payload either side sends or accepts. */
+    const val MAX_PAYLOAD_BYTES = 1 shl 20
+
+    // Encoder settings, sized for Bluetooth Classic's roughly 1-2 Mbps. Tune them here only.
+    const val TARGET_WIDTH = 320
+    const val TARGET_HEIGHT = 240
+    const val FRAME_RATE = 30
+    const val BIT_RATE = 400_000
+    const val KEYFRAME_INTERVAL_SECONDS = 1
+
+    /** Frames the glasses may queue before dropping the backlog to stay close to live. */
+    const val MAX_QUEUED_FRAMES = 5
+}

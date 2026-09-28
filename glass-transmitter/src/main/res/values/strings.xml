@@ -1,6 +1,11 @@
 <resources>
     <string name="app_name">InmoGlassStreamer</string>
-    <string name="permissions_denied">Camera and microphone access are required to stream.</string>
-    <string name="no_camera">No camera found on this device.</string>
-    <string name="camera_start_failed">Could not start the camera preview.</string>
+    <string name="status_waiting">Waiting for phone…</string>
+    <string name="status_no_receiver">No paired phone is running the receiver</string>
+    <string name="status_no_paired">Pair the phone in Bluetooth settings</string>
+    <string name="status_capturing">● Capturing video — sending to %1$s</string>
+    <string name="status_sending_test_images">● Sending test images to %1$s</string>
+    <string name="status_bluetooth_off">Bluetooth is off</string>
+    <string name="status_camera_permission">Camera permission needed</string>
+    <string name="status_bluetooth_permission">Bluetooth permission needed</string>
 </resources>
