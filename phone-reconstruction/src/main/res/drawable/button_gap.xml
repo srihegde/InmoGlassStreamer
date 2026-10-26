@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The space between buttons in the bottom row (a LinearLayout divider, so hidden buttons leave no gap). -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <size android:width="8dp" />
+    <solid android:color="@android:color/transparent" />
+</shape>

@@ -26,3 +26,4 @@ rootProject.name = "InmoGlassStreamer"
 include(":phone-receiver")
 include(":glass-transmitter")
 include(":stream-core")
+include(":phone-reconstruction")

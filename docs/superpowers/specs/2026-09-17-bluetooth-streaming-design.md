@@ -3,7 +3,8 @@
 **Date:** 2026-09-17
 **Status:** Approved section by section in conversation. Amended 2026-09-17 during implementation:
 both test mode and the camera feed raw YUV frames to the encoder, and the encoder's surface input
-was removed (see *Encoder input*).
+was removed (see *Encoder input*). Amended 2026-10-24: the wire format has message types 4–6, and
+readers skip unknown types instead of rejecting them (see *Wire format*).
 
 ## Goal
 
@@ -155,10 +156,27 @@ Every message is a header followed by a payload. All integers are big-endian.
 | 1 | `Config` | protocol version (u8), width (u32), height (u32), rotation degrees (u32: 0, 90, 180 or 270) |
 | 2 | `CodecConfig` | H.264 SPS/PPS bytes as emitted by the encoder with `BUFFER_FLAG_CODEC_CONFIG` |
 | 3 | `Frame` | flags (u8, bit 0 = keyframe), presentation time in microseconds (i64), H.264 frame bytes |
+| 4 | `CameraIntrinsics` | 37 bytes: fx, fy, cx, cy (f32); distortion model (u8: 0 = none, 1 = Brown–Conrady); k1, k2, p1, p2, k3 (f32, zero when model 0) |
+| 5 | `CameraPose` | 37 bytes: timestamp µs (i64); px, py, pz (f32); qw, qx, qy, qz (f32); tracking (u8: 0 = lost, 1 = limited, 2 = good) |
+| 6 | `SessionInfo` | 12 + n bytes: upX, upY, upZ (f32), then n bytes of UTF-8 description, n ≤ 256 |
+
+> **Amendment 2026-10-24.** Types 4–6 were added for the room-reconstruction project
+> (`2026-10-23-phone-reconstruction-design.md`, which fixes what they mean: intrinsics for the
+> encoded image before display rotation; camera-to-world poses in metres with OpenCV camera axes,
+> timestamped on the `Frame` clock; the world's up direction and a description of the source).
+> Types 1–3 and `StreamProtocol.VERSION` (1) are unchanged, so `glass-transmitter` sends the same
+> bytes as before. `StreamReader` now skips a message of an unknown type instead of throwing, so
+> newer senders can add types; a `phone-receiver` built before this change still throws.
 
 Reader rules:
 
-- A payload length over 1 MiB, an unknown type, or a malformed payload throws `ProtocolException`.
+- A payload length over 1 MiB or a malformed payload throws `ProtocolException`.
+- A message of an unknown type within the length limit is skipped: its payload is read and
+  discarded, and the reader returns the next message.
+- For types 4–6, a malformed payload is any of: a wrong payload size; a non-finite float; fx or
+  fy ≤ 0; a distortion model other than 0 or 1; a quaternion norm outside [0.99, 1.01]; a tracking
+  value other than 0–2; an up-vector norm outside [0.99, 1.01]; a description that isn't valid UTF-8.
+- `StreamWriter` throws `IllegalArgumentException` for a `SessionInfo` description over 256 bytes.
 - End of stream exactly between messages returns `null` (clean close).
 - End of stream partway through a message throws `ProtocolException` (truncated).
 - `StreamReader` throws `ProtocolException` for a `Config` whose protocol version differs from
@@ -166,6 +184,9 @@ Reader rules:
   mismatched app builds.
 
 A session is always `Config`, then `CodecConfig`, then a keyframe `Frame`, then further `Frame`s.
+A sender of types 4–6 sends `CameraIntrinsics` after `Config` and before the first `Frame` (again if
+they change), `SessionInfo` once after `Config`, and `CameraPose` messages in between as often as it
+has poses.
 
 ## Keeping it live
 
@@ -250,8 +271,9 @@ One recovery path: close the connection and let the normal reconnect start a fre
 ### Automated
 
 1. **Unit tests, `:stream-core` message format:** round trip of every message type; messages
-   delivered in small fragments; unknown type and over-limit length rejected; clean close versus
-   truncated message; protocol version mismatch.
+   delivered in small fragments; unknown type skipped (amended 2026-10-24; it was rejected);
+   over-limit length and malformed types 4–6 rejected; golden bytes shared with the Python tools;
+   clean close versus truncated message; protocol version mismatch.
 2. **Unit tests, `FrameQueuePolicy`:** overflow discards the backlog and requests a keyframe; frames
    are dropped until a keyframe; config messages are never dropped.
 3. **Unit tests, `DeviceOrder`:** last good device first; order is stable when there is none.

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="background">#0B0E12</color>
+    <color name="text_primary">#FFFFFF</color>
+    <color name="text_secondary">#B3FFFFFF</color>
+    <color name="text_hint">#80FFFFFF</color>
+    <color name="overlay_fill">#1FFFFFFF</color>
+    <color name="banner_fill">#14FFFFFF</color>
+    <color name="button_fill">#24FFFFFF</color>
+    <color name="button_fill_disabled">#12FFFFFF</color>
+
+    <!-- The settings sheet: its surface, the selected choice and the lines between rows. -->
+    <color name="sheet_background">#1A2027</color>
+    <color name="accent">#4CC3FF</color>
+    <color name="on_accent">#04121B</color>
+    <color name="divider">#14FFFFFF</color>
+
+    <!-- The status chip's dot in each phase; Stop and the go buttons use the same red and green. -->
+    <color name="status_capturing">#E5484D</color>
+    <color name="status_paused">#F5A524</color>
+    <color name="status_done">#30A46C</color>
+</resources>

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A pill, or a circle on a square view: the status chip and the gear's backing. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="@color/overlay_fill" />
+    <corners android:radius="999dp" />
+</shape>

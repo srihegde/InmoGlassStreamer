@@ -1,0 +1,6 @@
+# depth maps
+# file: 'mini.bag'
+# timestamp filename
+1000.005000 depth/1000.005000.png
+1000.038000 depth/1000.038000.png
+1000.071000 depth/1000.071000.png

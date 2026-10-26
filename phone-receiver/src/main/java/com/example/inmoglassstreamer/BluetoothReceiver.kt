@@ -135,6 +135,10 @@ class BluetoothReceiver(
                         }
                         active.decode(message)
                     }
+                    // Poses, intrinsics and session info are for the reconstruction app; this app only shows video.
+                    is StreamMessage.CameraIntrinsics,
+                    is StreamMessage.CameraPose,
+                    is StreamMessage.SessionInfo -> Unit
                 }
             }
         } catch (e: IOException) {

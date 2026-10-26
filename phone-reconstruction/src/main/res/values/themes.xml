@@ -1,0 +1,12 @@
+<resources>
+    <style name="Base.Theme.RoomReconstruction" parent="Theme.Material3.DayNight.NoActionBar" />
+
+    <style name="Theme.RoomReconstruction" parent="Base.Theme.RoomReconstruction" />
+
+    <!-- The settings sheet is dark whatever the system theme: the whole screen behind it is. -->
+    <style name="Theme.RoomReconstruction.SettingsSheet" parent="Theme.Material3.Dark.BottomSheetDialog">
+        <item name="colorPrimary">@color/accent</item>
+        <item name="colorOnPrimary">@color/on_accent</item>
+        <item name="bottomSheetStyle">@style/Widget.RoomReconstruction.BottomSheet</item>
+    </style>
+</resources>

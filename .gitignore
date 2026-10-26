@@ -13,3 +13,11 @@
 .externalNativeBuild
 .cxx
 local.properties
+phone-reconstruction/src/main/assets/metric3d_fp16.tflite
+phone-reconstruction/src/androidTest/assets/tum/
+tools/replay/.venv/
+recordings/
+build/host-cpp/
+.superpowers/
+__pycache__/
+tools/emulator/svehide/*.so

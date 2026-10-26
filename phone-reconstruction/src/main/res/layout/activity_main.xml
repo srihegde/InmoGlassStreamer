@@ -1,0 +1,203 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Layout C: the 3D view fills the screen (it draws the camera inset itself, below the chip) and
+     everything else floats over it. MainActivity shows the views that fit the phase. -->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/background"
+    tools:context=".MainActivity">
+
+    <com.example.reconstruction.viewer.ModelView
+        android:id="@+id/model_view"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:contentDescription="@string/model_view"
+        android:keepScreenOn="true" />
+
+    <!-- Padded clear of the system bars by MainActivity. -->
+    <FrameLayout
+        android:id="@+id/overlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent">
+
+        <LinearLayout
+            android:id="@+id/status_chip"
+            android:layout_width="wrap_content"
+            android:layout_height="30dp"
+            android:layout_gravity="top|start"
+            android:layout_marginStart="12dp"
+            android:layout_marginTop="12dp"
+            android:background="@drawable/bg_pill"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="10dp"
+            android:paddingEnd="12dp"
+            android:visibility="gone">
+
+            <View
+                android:id="@+id/status_dot"
+                android:layout_width="8dp"
+                android:layout_height="8dp"
+                android:background="@drawable/status_dot" />
+
+            <TextView
+                android:id="@+id/status_text"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="7dp"
+                android:textColor="@color/text_primary"
+                android:textSize="13sp"
+                android:textStyle="bold"
+                tools:text="Capturing 0:42" />
+        </LinearLayout>
+
+        <ImageButton
+            android:id="@+id/settings_button"
+            android:layout_width="40dp"
+            android:layout_height="40dp"
+            android:layout_gravity="top|end"
+            android:layout_marginTop="7dp"
+            android:layout_marginEnd="8dp"
+            android:background="@drawable/bg_pill"
+            android:contentDescription="@string/settings"
+            android:src="@drawable/ic_settings"
+            app:tint="@color/text_secondary" />
+
+        <TextView
+            android:id="@+id/empty_state"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:gravity="center"
+            android:paddingStart="32dp"
+            android:paddingEnd="32dp"
+            android:text="@string/empty_state"
+            android:textColor="@color/text_secondary"
+            android:textSize="15sp" />
+
+        <LinearLayout
+            android:id="@+id/bottom_panel"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_gravity="bottom"
+            android:orientation="vertical"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp"
+            android:paddingBottom="12dp">
+
+            <TextView
+                android:id="@+id/hint"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="center_horizontal"
+                android:layout_marginBottom="8dp"
+                android:text="@string/hint"
+                android:textColor="@color/text_hint"
+                android:textSize="12sp"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/input_banner"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="8dp"
+                android:background="@drawable/bg_banner"
+                android:paddingStart="12dp"
+                android:paddingTop="9dp"
+                android:paddingEnd="12dp"
+                android:paddingBottom="9dp"
+                android:text="@string/input_waiting"
+                android:textColor="@color/text_primary"
+                android:textSize="13sp" />
+
+            <!-- "Saved on the phone as …" in Done; filled in by the saving step. -->
+            <TextView
+                android:id="@+id/saved_line"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="8dp"
+                android:background="@drawable/bg_banner"
+                android:paddingStart="12dp"
+                android:paddingTop="9dp"
+                android:paddingEnd="12dp"
+                android:paddingBottom="9dp"
+                android:textColor="@color/text_primary"
+                android:textSize="13sp"
+                android:visibility="gone" />
+
+            <!-- "86 keyframes · 412 k points"; filled in once there is a model. -->
+            <TextView
+                android:id="@+id/stats"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="8dp"
+                android:textColor="@color/text_secondary"
+                android:textSize="13sp"
+                android:visibility="gone" />
+
+            <LinearLayout
+                android:id="@+id/buttons"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:divider="@drawable/button_gap"
+                android:orientation="horizontal"
+                android:showDividers="middle">
+
+                <Button
+                    android:id="@+id/start_button"
+                    style="@style/Widget.RoomReconstruction.Button"
+                    android:enabled="false"
+                    android:text="@string/start"
+                    app:backgroundTint="@color/button_go" />
+
+                <Button
+                    android:id="@+id/pause_button"
+                    style="@style/Widget.RoomReconstruction.Button"
+                    android:text="@string/pause"
+                    android:visibility="gone" />
+
+                <Button
+                    android:id="@+id/resume_button"
+                    style="@style/Widget.RoomReconstruction.Button"
+                    android:text="@string/resume"
+                    android:visibility="gone" />
+
+                <Button
+                    android:id="@+id/stop_button"
+                    style="@style/Widget.RoomReconstruction.Button"
+                    android:text="@string/stop"
+                    android:visibility="gone"
+                    app:backgroundTint="@color/status_capturing" />
+
+                <!-- Greyed out until the glasses can show a model (project 3). -->
+                <Button
+                    android:id="@+id/send_button"
+                    style="@style/Widget.RoomReconstruction.Button"
+                    android:enabled="false"
+                    android:text="@string/send_to_glasses"
+                    android:visibility="gone" />
+
+                <Button
+                    android:id="@+id/new_capture_button"
+                    style="@style/Widget.RoomReconstruction.Button"
+                    android:text="@string/new_capture"
+                    android:visibility="gone"
+                    app:backgroundTint="@color/button_go" />
+
+                <Button
+                    android:id="@+id/save_button"
+                    style="@style/Widget.RoomReconstruction.Button"
+                    android:text="@string/save"
+                    android:visibility="gone" />
+
+                <Button
+                    android:id="@+id/retry_button"
+                    style="@style/Widget.RoomReconstruction.Button"
+                    android:text="@string/retry"
+                    android:visibility="gone" />
+            </LinearLayout>
+        </LinearLayout>
+    </FrameLayout>
+</FrameLayout>

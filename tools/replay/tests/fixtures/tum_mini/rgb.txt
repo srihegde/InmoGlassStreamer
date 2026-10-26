@@ -1,0 +1,6 @@
+# color images
+# file: 'mini.bag'
+# timestamp filename
+1000.000000 rgb/1000.000000.png
+1000.033000 rgb/1000.033000.png
+1000.066000 rgb/1000.066000.png
