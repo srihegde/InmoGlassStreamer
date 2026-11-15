@@ -1,0 +1,311 @@
+diff --git a/Thirdparty/DBoW2/DBoW2/TemplatedVocabulary.h b/Thirdparty/DBoW2/DBoW2/TemplatedVocabulary.h
+index 0195934..f394ae0 100644
+--- a/Thirdparty/DBoW2/DBoW2/TemplatedVocabulary.h
++++ b/Thirdparty/DBoW2/DBoW2/TemplatedVocabulary.h
+@@ -18,6 +18,8 @@
+ #define __D_T_TEMPLATED_VOCABULARY__
+ 
+ #include <cassert>
++#include <cstdint>
++#include <cstring>
+ 
+ #include <vector>
+ #include <numeric>
+@@ -246,6 +248,20 @@ public:
+    */
+   void saveToTextFile(const std::string &filename) const;  
+ 
++  /**
++   * Loads the vocabulary from a binary file written by saveToBinaryFile.
++   * Only for binary descriptors (cv::Mat of F::L bytes, as FORB).
++   * @param filename
++   */
++  bool loadFromBinaryFile(const std::string &filename);
++
++  /**
++   * Saves the vocabulary into a binary file: the same tree as the text file,
++   * loaded about 20 times faster. Only for binary descriptors (as FORB).
++   * @param filename
++   */
++  bool saveToBinaryFile(const std::string &filename) const;
++
+   /**
+    * Saves the vocabulary into a file
+    * @param filename
+@@ -1379,6 +1395,10 @@ bool TemplatedVocabulary<TDescriptor,F>::loadFromTextFile(const std::string &fil
+     {
+         string snode;
+         getline(f,snode);
++        // The file ends with a newline, so the last getline reads an empty line. Upstream made it a
++        // phantom node from failed reads (uninitialised leaf flag and descriptor) hanging off the root.
++        if(snode.find_first_not_of(" \t\r") == string::npos)
++            continue;
+         stringstream ssnode;
+         ssnode << snode;
+ 
+@@ -1425,6 +1445,131 @@ bool TemplatedVocabulary<TDescriptor,F>::loadFromTextFile(const std::string &fil
+ 
+ // --------------------------------------------------------------------------
+ 
++// Binary vocabulary layout (host byte order; little-endian on every target we build):
++//   char[8] "ORBVOCB1", int32 k, int32 L, int32 scoring, int32 weighting,
++//   uint32 node count (without the root), uint32 descriptor bytes (F::L),
++//   then for each node in id order (1..count): int32 parent, uint8 is_leaf,
++//   descriptor bytes, float64 weight.
++// Nodes are stored in the order the text loader creates them, so loading either
++// file gives the same tree, child order and word ids.
++static const char kBinaryVocabularyMagic[8] = {'O','R','B','V','O','C','B','1'};
++
++template<class TDescriptor, class F>
++bool TemplatedVocabulary<TDescriptor,F>::loadFromBinaryFile(const std::string &filename)
++{
++    std::ifstream f(filename.c_str(), std::ios::in | std::ios::binary);
++    if(!f.is_open())
++        return false;
++
++    char magic[8];
++    int32_t k, L, scoring, weighting;
++    uint32_t count, descriptorBytes;
++    f.read(magic, sizeof(magic));
++    f.read((char*)&k, sizeof(k));
++    f.read((char*)&L, sizeof(L));
++    f.read((char*)&scoring, sizeof(scoring));
++    f.read((char*)&weighting, sizeof(weighting));
++    f.read((char*)&count, sizeof(count));
++    f.read((char*)&descriptorBytes, sizeof(descriptorBytes));
++    if(!f || memcmp(magic, kBinaryVocabularyMagic, sizeof(magic)) != 0 ||
++       descriptorBytes != (uint32_t)F::L || k < 0 || k > 20 || L < 1 || L > 10)
++    {
++        std::cerr << "Vocabulary loading failure: This is not a correct binary file!" << std::endl;
++        return false;
++    }
++
++    m_k = k;
++    m_L = L;
++    m_scoring = (ScoringType)scoring;
++    m_weighting = (WeightingType)weighting;
++    createScoringObject();
++
++    m_words.clear();
++    m_nodes.clear();
++    m_nodes.resize(count + 1);
++    m_nodes[0].id = 0;
++
++    std::vector<unsigned char> record(sizeof(int32_t) + 1 + descriptorBytes + sizeof(double));
++    for(NodeId nid = 1; nid <= count; nid++)
++    {
++        f.read((char*)record.data(), record.size());
++        if(!f)
++        {
++            std::cerr << "Vocabulary loading failure: The binary file is truncated!" << std::endl;
++            return false;
++        }
++        const unsigned char *p = record.data();
++        int32_t parent;
++        memcpy(&parent, p, sizeof(parent));
++        const bool isLeaf = p[sizeof(int32_t)] != 0;
++        if(parent < 0 || (uint32_t)parent >= nid)
++        {
++            std::cerr << "Vocabulary loading failure: Bad parent in the binary file!" << std::endl;
++            return false;
++        }
++
++        Node &node = m_nodes[nid];
++        node.id = nid;
++        node.parent = parent;
++        m_nodes[parent].children.push_back(nid);
++        node.descriptor.create(1, descriptorBytes, CV_8U);
++        memcpy(node.descriptor.data, p + sizeof(int32_t) + 1, descriptorBytes);
++        memcpy(&node.weight, p + sizeof(int32_t) + 1 + descriptorBytes, sizeof(double));
++
++        if(isLeaf)
++        {
++            node.word_id = m_words.size();
++            m_words.push_back(&node);
++        }
++        else
++        {
++            node.children.reserve(m_k);
++        }
++    }
++    return true;
++}
++
++// --------------------------------------------------------------------------
++
++template<class TDescriptor, class F>
++bool TemplatedVocabulary<TDescriptor,F>::saveToBinaryFile(const std::string &filename) const
++{
++    std::ofstream f(filename.c_str(), std::ios::out | std::ios::binary);
++    if(!f.is_open())
++        return false;
++
++    const int32_t k = m_k, L = m_L, scoring = m_scoring, weighting = m_weighting;
++    const uint32_t count = m_nodes.size() - 1, descriptorBytes = F::L;
++    f.write(kBinaryVocabularyMagic, sizeof(kBinaryVocabularyMagic));
++    f.write((const char*)&k, sizeof(k));
++    f.write((const char*)&L, sizeof(L));
++    f.write((const char*)&scoring, sizeof(scoring));
++    f.write((const char*)&weighting, sizeof(weighting));
++    f.write((const char*)&count, sizeof(count));
++    f.write((const char*)&descriptorBytes, sizeof(descriptorBytes));
++
++    for(size_t i = 1; i < m_nodes.size(); i++)
++    {
++        const Node &node = m_nodes[i];
++        const int32_t parent = node.parent;
++        // A word, as the text file's leaf flag (a childless node isn't always one).
++        const unsigned char isLeaf = (node.word_id < m_words.size() && m_words[node.word_id] == &node) ? 1 : 0;
++        if(node.descriptor.type() != CV_8U || node.descriptor.total() != descriptorBytes)
++        {
++            std::cerr << "Vocabulary saving failure: node " << i << " has no binary descriptor" << std::endl;
++            return false;
++        }
++        const cv::Mat descriptor = node.descriptor.isContinuous() ? node.descriptor : node.descriptor.clone();
++        f.write((const char*)&parent, sizeof(parent));
++        f.write((const char*)&isLeaf, sizeof(isLeaf));
++        f.write((const char*)descriptor.data, descriptorBytes);
++        f.write((const char*)&node.weight, sizeof(double));
++    }
++    return bool(f);
++}
++
++// --------------------------------------------------------------------------
++
+ template<class TDescriptor, class F>
+ void TemplatedVocabulary<TDescriptor,F>::saveToTextFile(const std::string &filename) const
+ {
+diff --git a/Tools/bin_vocabulary.cc b/Tools/bin_vocabulary.cc
+new file mode 100644
+index 0000000..707b983
+--- /dev/null
++++ b/Tools/bin_vocabulary.cc
+@@ -0,0 +1,89 @@
++/**
++* Converts the ORB vocabulary from text (ORBvoc.txt) to the binary format that
++* System loads when the vocabulary path ends in .bin, then checks the round trip.
++*
++* Usage: bin_vocabulary ORBvoc.txt ORBvoc.bin
++*
++* This file is part of ORB-SLAM3 as patched for InmoGlassStreamer (GPL-3.0).
++*/
++
++#include <chrono>
++#include <iostream>
++
++#include "ORBVocabulary.h"
++
++using namespace std;
++
++static double SecondsSince(const chrono::steady_clock::time_point &start)
++{
++    return chrono::duration<double>(chrono::steady_clock::now() - start).count();
++}
++
++int main(int argc, char **argv)
++{
++    if(argc != 3)
++    {
++        cerr << "Usage: " << argv[0] << " ORBvoc.txt ORBvoc.bin" << endl;
++        return 1;
++    }
++
++    ORB_SLAM3::ORBVocabulary text;
++    auto start = chrono::steady_clock::now();
++    if(!text.loadFromTextFile(argv[1]))
++    {
++        cerr << "Failed to load the text vocabulary " << argv[1] << endl;
++        return 1;
++    }
++    cout << "Loaded " << argv[1] << " (" << text.size() << " words) in " << SecondsSince(start) << " s" << endl;
++
++    if(!text.saveToBinaryFile(argv[2]))
++    {
++        cerr << "Failed to write " << argv[2] << endl;
++        return 1;
++    }
++
++    ORB_SLAM3::ORBVocabulary binary;
++    start = chrono::steady_clock::now();
++    if(!binary.loadFromBinaryFile(argv[2]))
++    {
++        cerr << "Failed to load back " << argv[2] << endl;
++        return 1;
++    }
++    cout << "Loaded " << argv[2] << " in " << SecondsSince(start) << " s" << endl;
++
++    // The two must be the same tree: same parameters, and every word with the same
++    // descriptor, weight and parent chain up to the root.
++    bool same = binary.size() == text.size() &&
++                binary.getBranchingFactor() == text.getBranchingFactor() &&
++                binary.getDepthLevels() == text.getDepthLevels() &&
++                binary.getScoringType() == text.getScoringType() &&
++                binary.getWeightingType() == text.getWeightingType();
++    for(DBoW2::WordId w = 0; same && w < text.size(); w++)
++    {
++        same = binary.getWordWeight(w) == text.getWordWeight(w) &&
++               cv::norm(binary.getWord(w), text.getWord(w), cv::NORM_HAMMING) == 0;
++        for(int up = 1; same && up <= text.getDepthLevels(); up++)
++            same = binary.getParentNode(w, up) == text.getParentNode(w, up);
++    }
++    // Internal nodes' descriptors steer every lookup, so random descriptors must
++    // land on the same words.
++    cv::RNG rng(7);
++    vector<cv::Mat> features(1000);
++    for(cv::Mat &feature : features)
++    {
++        feature.create(1, 32, CV_8U);
++        rng.fill(feature, cv::RNG::UNIFORM, 0, 256);
++    }
++    DBoW2::BowVector textWords, binaryWords;
++    text.transform(features, textWords);
++    binary.transform(features, binaryWords);
++    same = same && textWords == binaryWords;
++
++    if(!same)
++    {
++        cerr << "The binary vocabulary doesn't match the text one" << endl;
++        return 1;
++    }
++    cout << "Wrote " << argv[2] << "; it matches the text vocabulary" << endl;
++    return 0;
++}
+diff --git a/src/System.cc b/src/System.cc
+index 6eca040..d6d2f85 100644
+--- a/src/System.cc
++++ b/src/System.cc
+@@ -39,6 +39,16 @@ namespace ORB_SLAM3
+ 
+ Verbose::eLevel Verbose::th = Verbose::VERBOSITY_NORMAL;
+ 
++// Loads ORBvoc.txt, or ORBvoc.bin (a path ending in .bin) made from it by Tools/bin_vocabulary.
++static bool LoadVocabulary(ORBVocabulary* pVocabulary, const string &strVocFile)
++{
++    const string binary = ".bin";
++    if(strVocFile.size() >= binary.size() &&
++       strVocFile.compare(strVocFile.size() - binary.size(), binary.size(), binary) == 0)
++        return pVocabulary->loadFromBinaryFile(strVocFile);
++    return pVocabulary->loadFromTextFile(strVocFile);
++}
++
+ System::System(const string &strVocFile, const string &strSettingsFile, const eSensor sensor,
+                const bool bUseViewer, const int initFr, const string &strSequence):
+     mSensor(sensor), mbReset(false), mbResetActiveMap(false),
+@@ -116,7 +126,7 @@ System::System(const string &strVocFile, const string &strSettingsFile, const eS
+         cout << endl << "Loading ORB Vocabulary. This could take a while..." << endl;
+ 
+         mpVocabulary = new ORBVocabulary();
+-        bool bVocLoad = mpVocabulary->loadFromTextFile(strVocFile);
++        bool bVocLoad = LoadVocabulary(mpVocabulary, strVocFile);
+         if(!bVocLoad)
+         {
+             cerr << "Wrong path to vocabulary. " << endl;
+@@ -138,7 +148,7 @@ System::System(const string &strVocFile, const string &strSettingsFile, const eS
+         cout << endl << "Loading ORB Vocabulary. This could take a while..." << endl;
+ 
+         mpVocabulary = new ORBVocabulary();
+-        bool bVocLoad = mpVocabulary->loadFromTextFile(strVocFile);
++        bool bVocLoad = LoadVocabulary(mpVocabulary, strVocFile);
+         if(!bVocLoad)
+         {
+             cerr << "Wrong path to vocabulary. " << endl;

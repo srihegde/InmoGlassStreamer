@@ -17,6 +17,6 @@
         android:padding="24dp"
         android:text="@string/status_waiting"
         android:textColor="@android:color/white"
-        android:textSize="24sp" />
+        android:textSize="32sp" />
 
 </FrameLayout>

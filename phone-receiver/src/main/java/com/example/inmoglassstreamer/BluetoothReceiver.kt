@@ -139,6 +139,8 @@ class BluetoothReceiver(
                     is StreamMessage.CameraIntrinsics,
                     is StreamMessage.CameraPose,
                     is StreamMessage.SessionInfo -> Unit
+                    // Capture messages (types 7 and up) are for the reconstruction app too.
+                    else -> Unit
                 }
             }
         } catch (e: IOException) {

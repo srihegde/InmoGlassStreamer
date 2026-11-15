@@ -1,0 +1,303 @@
+diff --git a/include/Map.h b/include/Map.h
+index 44425ed..f186c77 100644
+--- a/include/Map.h
++++ b/include/Map.h
+@@ -67,6 +67,8 @@ class Map
+         ar & mbIsInertial;
+         ar & mbIMU_BA1;
+         ar & mbIMU_BA2;
++        ar & mbIMU_BA1Done;
++        ar & mbIMU_BA2Done;
+     }
+ #endif
+ 
+@@ -126,6 +128,11 @@ public:
+     void SetIniertialBA2();
+     bool GetIniertialBA1();
+     bool GetIniertialBA2();
++    // SetIniertialBA1/2 mark a VIBA as started, before it runs; these mark it as finished.
++    void SetInertialBA1Done();
++    void SetInertialBA2Done();
++    bool GetInertialBA1Done();
++    bool GetInertialBA2Done();
+ 
+     void PrintEssentialGraph();
+     bool CheckEssentialGraph();
+@@ -197,12 +204,29 @@ protected:
+     bool mbIsInertial;
+     bool mbIMU_BA1;
+     bool mbIMU_BA2;
++    bool mbIMU_BA1Done;
++    bool mbIMU_BA2Done;
+ 
+     // Mutex
+     std::mutex mMutexMap;
+ 
+ };
+ 
++// The active map as the last frame left it: Tracking records it before releasing the map, so the
++// first keyframe's pose is consistent with that frame's pose.
++struct ActiveMapStatus
++{
++    bool valid = false;               // false if the last frame returned before reaching the map
++    bool frameTracked = false;        // the last frame was tracked (state OK) and has a pose
++    long unsigned int mapId = 0;
++    bool imuInitialized = false;
++    bool inertialBA1Done = false;     // VIBA 1 has finished, not just started
++    bool inertialBA2Done = false;     // VIBA 2 has finished: the IMU initialisation is complete
++    bool hasOriginKF = false;
++    long unsigned int originKFId = 0;
++    Sophus::SE3f originKFTcw;         // the map's first keyframe, world to camera
++};
++
+ } //namespace ORB_SLAM3
+ 
+ #endif // MAP_H
+diff --git a/include/System.h b/include/System.h
+index a765a70..f3b6c3a 100644
+--- a/include/System.h
++++ b/include/System.h
+@@ -171,6 +171,9 @@ public:
+     // Information from most recent processed frame
+     // You can call this right after TrackMonocular (or stereo or RGBD)
+     int GetTrackingState();
++    // The active map as the most recent frame left it: its id, how far its IMU initialisation has
++    // got, and its first keyframe's pose, consistent with that frame's pose.
++    ActiveMapStatus GetActiveMapStatus();
+     std::vector<MapPoint*> GetTrackedMapPoints();
+     std::vector<cv::KeyPoint> GetTrackedKeyPointsUn();
+ 
+@@ -247,6 +250,7 @@ private:
+     int mTrackingState;
+     std::vector<MapPoint*> mTrackedMapPoints;
+     std::vector<cv::KeyPoint> mTrackedKeyPointsUn;
++    ActiveMapStatus mActiveMapStatus;
+     std::mutex mMutexState;
+ 
+     //
+diff --git a/include/Tracking.h b/include/Tracking.h
+index 629730e..973db0a 100644
+--- a/include/Tracking.h
++++ b/include/Tracking.h
+@@ -104,6 +104,9 @@ public:
+ 
+     float GetImageScale();
+ 
++    // The active map as the last frame left it.
++    ActiveMapStatus GetActiveMapStatus();
++
+ #ifdef REGISTER_LOOP
+     void RequestStop();
+     bool isStopped();
+@@ -193,6 +196,10 @@ protected:
+     // Main tracking function. It is independent of the input sensor.
+     void Track();
+ 
++    // Records mActiveMapStatus; Track calls it on return while it still holds the map.
++    void RecordActiveMapStatus();
++    ActiveMapStatus mActiveMapStatus;
++
+     // Map initialization for stereo and RGB-D
+     void StereoInitialization();
+ 
+diff --git a/src/LocalMapping.cc b/src/LocalMapping.cc
+index 53df332..9a412a1 100644
+--- a/src/LocalMapping.cc
++++ b/src/LocalMapping.cc
+@@ -205,11 +205,13 @@ void LocalMapping::Run()
+                             if (mTinit>5.0f)
+                             {
+                                 cout << "start VIBA 1" << endl;
+-                                mpCurrentKeyFrame->GetMap()->SetIniertialBA1();
++                                Map* pVibaMap = mpCurrentKeyFrame->GetMap();
++                                pVibaMap->SetIniertialBA1();
+                                 if (mbMonocular)
+                                     InitializeIMU(1.f, 1e5, true);
+                                 else
+                                     InitializeIMU(1.f, 1e5, true);
++                                pVibaMap->SetInertialBA1Done();
+ 
+                                 cout << "end VIBA 1" << endl;
+                             }
+@@ -217,11 +219,13 @@ void LocalMapping::Run()
+                         else if(!mpCurrentKeyFrame->GetMap()->GetIniertialBA2()){
+                             if (mTinit>15.0f){
+                                 cout << "start VIBA 2" << endl;
+-                                mpCurrentKeyFrame->GetMap()->SetIniertialBA2();
++                                Map* pVibaMap = mpCurrentKeyFrame->GetMap();
++                                pVibaMap->SetIniertialBA2();
+                                 if (mbMonocular)
+                                     InitializeIMU(0.f, 0.f, true);
+                                 else
+                                     InitializeIMU(0.f, 0.f, true);
++                                pVibaMap->SetInertialBA2Done();
+ 
+                                 cout << "end VIBA 2" << endl;
+                             }
+diff --git a/src/Map.cc b/src/Map.cc
+index b72651f..a12d985 100644
+--- a/src/Map.cc
++++ b/src/Map.cc
+@@ -27,14 +27,16 @@ namespace ORB_SLAM3
+ long unsigned int Map::nNextId=0;
+ 
+ Map::Map():mnMaxKFid(0),mnBigChangeIdx(0), mbImuInitialized(false), mnMapChange(0), mpFirstRegionKF(static_cast<KeyFrame*>(NULL)),
+-mbFail(false), mIsInUse(false), mHasTumbnail(false), mbBad(false), mnMapChangeNotified(0), mbIsInertial(false), mbIMU_BA1(false), mbIMU_BA2(false)
++mbFail(false), mIsInUse(false), mHasTumbnail(false), mbBad(false), mnMapChangeNotified(0), mbIsInertial(false), mbIMU_BA1(false), mbIMU_BA2(false),
++mbIMU_BA1Done(false), mbIMU_BA2Done(false)
+ {
+     mnId=nNextId++;
+ }
+ 
+ Map::Map(int initKFid):mnInitKFid(initKFid), mnMaxKFid(initKFid),/*mnLastLoopKFid(initKFid),*/ mnBigChangeIdx(0), mIsInUse(false),
+                        mHasTumbnail(false), mbBad(false), mbImuInitialized(false), mpFirstRegionKF(static_cast<KeyFrame*>(NULL)),
+-                       mnMapChange(0), mbFail(false), mnMapChangeNotified(0), mbIsInertial(false), mbIMU_BA1(false), mbIMU_BA2(false)
++                       mnMapChange(0), mbFail(false), mnMapChangeNotified(0), mbIsInertial(false), mbIMU_BA1(false), mbIMU_BA2(false),
++                       mbIMU_BA1Done(false), mbIMU_BA2Done(false)
+ {
+     mnId=nNextId++;
+ }
+@@ -225,6 +227,8 @@ void Map::clear()
+     mvpKeyFrameOrigins.clear();
+     mbIMU_BA1 = false;
+     mbIMU_BA2 = false;
++    mbIMU_BA1Done = false;
++    mbIMU_BA2Done = false;
+ }
+ 
+ bool Map::IsInUse()
+@@ -312,6 +316,30 @@ bool Map::GetIniertialBA2()
+     return mbIMU_BA2;
+ }
+ 
++void Map::SetInertialBA1Done()
++{
++    unique_lock<mutex> lock(mMutexMap);
++    mbIMU_BA1Done = true;
++}
++
++void Map::SetInertialBA2Done()
++{
++    unique_lock<mutex> lock(mMutexMap);
++    mbIMU_BA2Done = true;
++}
++
++bool Map::GetInertialBA1Done()
++{
++    unique_lock<mutex> lock(mMutexMap);
++    return mbIMU_BA1Done;
++}
++
++bool Map::GetInertialBA2Done()
++{
++    unique_lock<mutex> lock(mMutexMap);
++    return mbIMU_BA2Done;
++}
++
+ void Map::ChangeId(long unsigned int nId)
+ {
+     mnId = nId;
+diff --git a/src/System.cc b/src/System.cc
+index d6d2f85..ff45ac9 100644
+--- a/src/System.cc
++++ b/src/System.cc
+@@ -325,6 +325,7 @@ Sophus::SE3f System::TrackStereo(const cv::Mat &imLeft, const cv::Mat &imRight,
+     mTrackingState = mpTracker->mState;
+     mTrackedMapPoints = mpTracker->mCurrentFrame.mvpMapPoints;
+     mTrackedKeyPointsUn = mpTracker->mCurrentFrame.mvKeysUn;
++    mActiveMapStatus = mpTracker->GetActiveMapStatus();
+ 
+     return Tcw;
+ }
+@@ -397,6 +398,7 @@ Sophus::SE3f System::TrackRGBD(const cv::Mat &im, const cv::Mat &depthmap, const
+     mTrackingState = mpTracker->mState;
+     mTrackedMapPoints = mpTracker->mCurrentFrame.mvpMapPoints;
+     mTrackedKeyPointsUn = mpTracker->mCurrentFrame.mvKeysUn;
++    mActiveMapStatus = mpTracker->GetActiveMapStatus();
+     return Tcw;
+ }
+ 
+@@ -473,6 +475,7 @@ Sophus::SE3f System::TrackMonocular(const cv::Mat &im, const double &timestamp,
+     mTrackingState = mpTracker->mState;
+     mTrackedMapPoints = mpTracker->mCurrentFrame.mvpMapPoints;
+     mTrackedKeyPointsUn = mpTracker->mCurrentFrame.mvKeysUn;
++    mActiveMapStatus = mpTracker->GetActiveMapStatus();
+ 
+     return Tcw;
+ }
+@@ -1323,6 +1326,12 @@ int System::GetTrackingState()
+     return mTrackingState;
+ }
+ 
++ActiveMapStatus System::GetActiveMapStatus()
++{
++    unique_lock<mutex> lock(mMutexState);
++    return mActiveMapStatus;
++}
++
+ vector<MapPoint*> System::GetTrackedMapPoints()
+ {
+     unique_lock<mutex> lock(mMutexState);
+diff --git a/src/Tracking.cc b/src/Tracking.cc
+index ef28487..4692a0c 100644
+--- a/src/Tracking.cc
++++ b/src/Tracking.cc
+@@ -1780,6 +1780,35 @@ bool Tracking::PredictStateIMU()
+     return false;
+ }
+ 
++void Tracking::RecordActiveMapStatus()
++{
++    ActiveMapStatus status;
++    status.valid = true;
++    status.frameTracked = mState==OK && mCurrentFrame.isSet();
++    Map* pMap = mpAtlas->GetCurrentMap();
++    if(pMap)
++    {
++        status.mapId = pMap->GetId();
++        status.imuInitialized = pMap->isImuInitialized();
++        status.inertialBA1Done = pMap->GetInertialBA1Done();
++        status.inertialBA2Done = pMap->GetInertialBA2Done();
++        // A map that has just been reset has no keyframes, and its origin pointer is stale.
++        KeyFrame* pOrigin = pMap->KeyFramesInMap() > 0 ? pMap->GetOriginKF() : static_cast<KeyFrame*>(NULL);
++        if(pOrigin)
++        {
++            status.hasOriginKF = true;
++            status.originKFId = pOrigin->mnId;
++            status.originKFTcw = pOrigin->GetPose();
++        }
++    }
++    mActiveMapStatus = status;
++}
++
++ActiveMapStatus Tracking::GetActiveMapStatus()
++{
++    return mActiveMapStatus;
++}
++
+ void Tracking::ResetFrameIMU()
+ {
+     // TODO To implement...
+@@ -1788,6 +1817,8 @@ void Tracking::ResetFrameIMU()
+ 
+ void Tracking::Track()
+ {
++    // Until this frame reaches the map (below), it has no status of its own.
++    mActiveMapStatus = ActiveMapStatus();
+ 
+     if (bStepByStep)
+     {
+@@ -1879,6 +1910,13 @@ void Tracking::Track()
+ 
+     // Get Map Mutex -> Map cannot be changed
+     unique_lock<mutex> lock(pCurrentMap->mMutexMapUpdate);
++    // Records the active map's status however Track returns from here, before the lock is released
++    // (locals are destroyed in reverse order), so local mapping can't move the map in between.
++    struct StatusOnReturn
++    {
++        Tracking* pTracker;
++        ~StatusOnReturn() { pTracker->RecordActiveMapStatus(); }
++    } statusOnReturn{this};
+ 
+     mbMapUpdated = false;
+ 

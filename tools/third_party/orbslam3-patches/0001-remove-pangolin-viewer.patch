@@ -1,0 +1,371 @@
+diff --git a/include/Map.h b/include/Map.h
+index 0e0a49c..d9d22a7 100644
+--- a/include/Map.h
++++ b/include/Map.h
+@@ -24,7 +24,6 @@
+ #include "KeyFrame.h"
+ 
+ #include <set>
+-#include <pangolin/pangolin.h>
+ #include <mutex>
+ 
+ #include <boost/serialization/base_object.hpp>
+@@ -187,9 +186,6 @@ protected:
+     int mnBigChangeIdx;
+ 
+ 
+-    // View of the map in aerial sight (for the AtlasViewer)
+-    GLubyte* mThumbnail;
+-
+     bool mIsInUse;
+     bool mHasTumbnail;
+     bool mbBad = false;
+diff --git a/include/System.h b/include/System.h
+index 872c86e..78a1ca4 100644
+--- a/include/System.h
++++ b/include/System.h
+@@ -30,13 +30,11 @@
+ 
+ #include "Tracking.h"
+ #include "FrameDrawer.h"
+-#include "MapDrawer.h"
+ #include "Atlas.h"
+ #include "LocalMapping.h"
+ #include "LoopClosing.h"
+ #include "KeyFrameDatabase.h"
+ #include "ORBVocabulary.h"
+-#include "Viewer.h"
+ #include "ImuTypes.h"
+ #include "Settings.h"
+ 
+@@ -71,9 +69,7 @@ public:
+     }
+ };
+ 
+-class Viewer;
+ class FrameDrawer;
+-class MapDrawer;
+ class Atlas;
+ class Tracking;
+ class LocalMapping;
+@@ -101,7 +97,8 @@ public:
+ 
+ public:
+     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+-    // Initialize the SLAM system. It launches the Local Mapping, Loop Closing and Viewer threads.
++    // Initialize the SLAM system. It launches the Local Mapping and Loop Closing threads.
++    // bUseViewer is ignored: this build has no viewer (no Pangolin).
+     System(const string &strVocFile, const string &strSettingsFile, const eSensor sensor, const bool bUseViewer = true, const int initFr = 0, const string &strSequence = std::string());
+ 
+     // Proccess the given stereo frame. Images must be synchronized and rectified.
+@@ -224,17 +221,12 @@ private:
+     // a pose graph optimization and full bundle adjustment (in a new thread) afterwards.
+     LoopClosing* mpLoopCloser;
+ 
+-    // The viewer draws the map and the current camera pose. It uses Pangolin.
+-    Viewer* mpViewer;
+-
+     FrameDrawer* mpFrameDrawer;
+-    MapDrawer* mpMapDrawer;
+ 
+-    // System threads: Local Mapping, Loop Closing, Viewer.
++    // System threads: Local Mapping, Loop Closing.
+     // The Tracking thread "lives" in the main execution thread that creates the System object.
+     std::thread* mptLocalMapping;
+     std::thread* mptLoopClosing;
+-    std::thread* mptViewer;
+ 
+     // Reset flag
+     std::mutex mMutexReset;
+diff --git a/include/Tracking.h b/include/Tracking.h
+index 863c98e..629730e 100644
+--- a/include/Tracking.h
++++ b/include/Tracking.h
+@@ -23,7 +23,6 @@
+ #include <opencv2/core/core.hpp>
+ #include <opencv2/features2d/features2d.hpp>
+ 
+-#include "Viewer.h"
+ #include "FrameDrawer.h"
+ #include "Atlas.h"
+ #include "LocalMapping.h"
+@@ -32,7 +31,6 @@
+ #include "ORBVocabulary.h"
+ #include "KeyFrameDatabase.h"
+ #include "ORBextractor.h"
+-#include "MapDrawer.h"
+ #include "System.h"
+ #include "ImuTypes.h"
+ #include "Settings.h"
+@@ -45,7 +43,6 @@
+ namespace ORB_SLAM3
+ {
+ 
+-class Viewer;
+ class FrameDrawer;
+ class Atlas;
+ class LocalMapping;
+@@ -58,7 +55,7 @@ class Tracking
+ 
+ public:
+     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+-    Tracking(System* pSys, ORBVocabulary* pVoc, FrameDrawer* pFrameDrawer, MapDrawer* pMapDrawer, Atlas* pAtlas,
++    Tracking(System* pSys, ORBVocabulary* pVoc, FrameDrawer* pFrameDrawer, Atlas* pAtlas,
+              KeyFrameDatabase* pKFDB, const string &strSettingPath, const int sensor, Settings* settings, const string &_nameSeq=std::string());
+ 
+     ~Tracking();
+@@ -77,7 +74,6 @@ public:
+ 
+     void SetLocalMapper(LocalMapping* pLocalMapper);
+     void SetLoopClosing(LoopClosing* pLoopClosing);
+-    void SetViewer(Viewer* pViewer);
+     void SetStepByStep(bool bSet);
+     bool GetStepByStep();
+ 
+@@ -278,9 +274,7 @@ protected:
+     System* mpSystem;
+     
+     //Drawers
+-    Viewer* mpViewer;
+     FrameDrawer* mpFrameDrawer;
+-    MapDrawer* mpMapDrawer;
+     bool bStepByStep;
+ 
+     //Atlas
+diff --git a/src/Atlas.cc b/src/Atlas.cc
+index 7bdea06..6cb35c4 100644
+--- a/src/Atlas.cc
++++ b/src/Atlas.cc
+@@ -17,7 +17,6 @@
+ */
+ 
+ #include "Atlas.h"
+-#include "Viewer.h"
+ 
+ #include "GeometricCamera.h"
+ #include "Pinhole.h"
+diff --git a/src/Map.cc b/src/Map.cc
+index f1f8cd0..b72651f 100644
+--- a/src/Map.cc
++++ b/src/Map.cc
+@@ -30,7 +30,6 @@ Map::Map():mnMaxKFid(0),mnBigChangeIdx(0), mbImuInitialized(false), mnMapChange(
+ mbFail(false), mIsInUse(false), mHasTumbnail(false), mbBad(false), mnMapChangeNotified(0), mbIsInertial(false), mbIMU_BA1(false), mbIMU_BA2(false)
+ {
+     mnId=nNextId++;
+-    mThumbnail = static_cast<GLubyte*>(NULL);
+ }
+ 
+ Map::Map(int initKFid):mnInitKFid(initKFid), mnMaxKFid(initKFid),/*mnLastLoopKFid(initKFid),*/ mnBigChangeIdx(0), mIsInUse(false),
+@@ -38,7 +37,6 @@ Map::Map(int initKFid):mnInitKFid(initKFid), mnMaxKFid(initKFid),/*mnLastLoopKFi
+                        mnMapChange(0), mbFail(false), mnMapChangeNotified(0), mbIsInertial(false), mbIMU_BA1(false), mbIMU_BA2(false)
+ {
+     mnId=nNextId++;
+-    mThumbnail = static_cast<GLubyte*>(NULL);
+ }
+ 
+ Map::~Map()
+@@ -49,10 +47,6 @@ Map::~Map()
+     //TODO: erase all keyframes from memory
+     mspKeyFrames.clear();
+ 
+-    if(mThumbnail)
+-        delete mThumbnail;
+-    mThumbnail = static_cast<GLubyte*>(NULL);
+-
+     mvpReferenceMapPoints.clear();
+     mvpKeyFrameOrigins.clear();
+ }
+diff --git a/src/System.cc b/src/System.cc
+index 60d9c51..1882778 100644
+--- a/src/System.cc
++++ b/src/System.cc
+@@ -21,7 +21,6 @@
+ #include "System.h"
+ #include "Converter.h"
+ #include <thread>
+-#include <pangolin/pangolin.h>
+ #include <iomanip>
+ #include <openssl/md5.h>
+ #include <boost/serialization/base_object.hpp>
+@@ -40,7 +39,7 @@ Verbose::eLevel Verbose::th = Verbose::VERBOSITY_NORMAL;
+ 
+ System::System(const string &strVocFile, const string &strSettingsFile, const eSensor sensor,
+                const bool bUseViewer, const int initFr, const string &strSequence):
+-    mSensor(sensor), mpViewer(static_cast<Viewer*>(NULL)), mbReset(false), mbResetActiveMap(false),
++    mSensor(sensor), mbReset(false), mbResetActiveMap(false),
+     mbActivateLocalizationMode(false), mbDeactivateLocalizationMode(false), mbShutDown(false)
+ {
+     // Output welcome message
+@@ -181,14 +180,13 @@ System::System(const string &strVocFile, const string &strSettingsFile, const eS
+     if (mSensor==IMU_STEREO || mSensor==IMU_MONOCULAR || mSensor==IMU_RGBD)
+         mpAtlas->SetInertialSensor();
+ 
+-    //Create Drawers. These are used by the Viewer
++    //Create the frame drawer (it keeps the last frame's state)
+     mpFrameDrawer = new FrameDrawer(mpAtlas);
+-    mpMapDrawer = new MapDrawer(mpAtlas, strSettingsFile, settings_);
+ 
+     //Initialize the Tracking thread
+     //(it will live in the main thread of execution, the one that called this constructor)
+     cout << "Seq. Name: " << strSequence << endl;
+-    mpTracker = new Tracking(this, mpVocabulary, mpFrameDrawer, mpMapDrawer,
++    mpTracker = new Tracking(this, mpVocabulary, mpFrameDrawer,
+                              mpAtlas, mpKeyFrameDatabase, strSettingsFile, mSensor, settings_, strSequence);
+ 
+     //Initialize the Local Mapping thread and launch
+@@ -225,17 +223,6 @@ System::System(const string &strVocFile, const string &strSettingsFile, const eS
+ 
+     //usleep(10*1000*1000);
+ 
+-    //Initialize the Viewer thread and launch
+-    if(bUseViewer)
+-    //if(false) // TODO
+-    {
+-        mpViewer = new Viewer(this, mpFrameDrawer,mpMapDrawer,mpTracker,strSettingsFile,settings_);
+-        mptViewer = new thread(&Viewer::Run, mpViewer);
+-        mpTracker->SetViewer(mpViewer);
+-        mpLoopCloser->mpViewer = mpViewer;
+-        mpViewer->both = mpFrameDrawer->both;
+-    }
+-
+     // Fix verbosity
+     Verbose::SetTh(Verbose::VERBOSITY_QUIET);
+ 
+@@ -523,12 +510,6 @@ void System::Shutdown()
+ 
+     mpLocalMapper->RequestFinish();
+     mpLoopCloser->RequestFinish();
+-    /*if(mpViewer)
+-    {
+-        mpViewer->RequestFinish();
+-        while(!mpViewer->isFinished())
+-            usleep(5000);
+-    }*/
+ 
+     // Wait until all thread have effectively stopped
+     /*while(!mpLocalMapper->isFinished() || !mpLoopCloser->isFinished() || mpLoopCloser->isRunningGBA())
+@@ -551,9 +532,6 @@ void System::Shutdown()
+         SaveAtlas(FileType::BINARY_FILE);
+     }
+ 
+-    /*if(mpViewer)
+-        pangolin::BindToContext("ORB-SLAM2: Map Viewer");*/
+-
+ #ifdef REGISTER_TIMES
+     mpTracker->PrintTimeStats();
+ #endif
+diff --git a/src/Tracking.cc b/src/Tracking.cc
+index 5191451..ef28487 100644
+--- a/src/Tracking.cc
++++ b/src/Tracking.cc
+@@ -41,11 +41,11 @@ namespace ORB_SLAM3
+ {
+ 
+ 
+-Tracking::Tracking(System *pSys, ORBVocabulary* pVoc, FrameDrawer *pFrameDrawer, MapDrawer *pMapDrawer, Atlas *pAtlas, KeyFrameDatabase* pKFDB, const string &strSettingPath, const int sensor, Settings* settings, const string &_nameSeq):
++Tracking::Tracking(System *pSys, ORBVocabulary* pVoc, FrameDrawer *pFrameDrawer, Atlas *pAtlas, KeyFrameDatabase* pKFDB, const string &strSettingPath, const int sensor, Settings* settings, const string &_nameSeq):
+     mState(NO_IMAGES_YET), mSensor(sensor), mTrackedFr(0), mbStep(false),
+     mbOnlyTracking(false), mbMapUpdated(false), mbVO(false), mpORBVocabulary(pVoc), mpKeyFrameDB(pKFDB),
+-    mbReadyToInitializate(false), mpSystem(pSys), mpViewer(NULL), bStepByStep(false),
+-    mpFrameDrawer(pFrameDrawer), mpMapDrawer(pMapDrawer), mpAtlas(pAtlas), mnLastRelocFrameId(0), time_recently_lost(5.0),
++    mbReadyToInitializate(false), mpSystem(pSys), bStepByStep(false),
++    mpFrameDrawer(pFrameDrawer), mpAtlas(pAtlas), mnLastRelocFrameId(0), time_recently_lost(5.0),
+     mnInitialFrameId(0), mbCreatedMap(false), mnFirstFrameId(0), mpCamera2(nullptr), mpLastKeyFrame(static_cast<KeyFrame*>(NULL))
+ {
+     // Load camera parameters from settings file
+@@ -1434,11 +1434,6 @@ void Tracking::SetLoopClosing(LoopClosing *pLoopClosing)
+     mpLoopClosing=pLoopClosing;
+ }
+ 
+-void Tracking::SetViewer(Viewer *pViewer)
+-{
+-    mpViewer=pViewer;
+-}
+-
+ void Tracking::SetStepByStep(bool bSet)
+ {
+     bStepByStep = bSet;
+@@ -2199,8 +2194,6 @@ void Tracking::Track()
+ 
+         // Update drawer
+         mpFrameDrawer->Update(this);
+-        if(mCurrentFrame.isSet())
+-            mpMapDrawer->SetCurrentCameraPose(mCurrentFrame.GetPose());
+ 
+         if(bOK || mState==RECENTLY_LOST)
+         {
+@@ -2215,9 +2208,6 @@ void Tracking::Track()
+                 mbVelocity = false;
+             }
+ 
+-            if(mSensor == System::IMU_MONOCULAR || mSensor == System::IMU_STEREO || mSensor == System::IMU_RGBD)
+-                mpMapDrawer->SetCurrentCameraPose(mCurrentFrame.GetPose());
+-
+             // Clean VO matches
+             for(int i=0; i<mCurrentFrame.N; i++)
+             {
+@@ -2438,8 +2428,6 @@ void Tracking::StereoInitialization()
+ 
+         mpAtlas->GetCurrentMap()->mvpKeyFrameOrigins.push_back(pKFini);
+ 
+-        mpMapDrawer->SetCurrentCameraPose(mCurrentFrame.GetPose());
+-
+         mState=OK;
+     }
+ }
+@@ -2649,8 +2637,6 @@ void Tracking::CreateInitialMapMonocular()
+ 
+     mpAtlas->SetReferenceMapPoints(mvpLocalMapPoints);
+ 
+-    mpMapDrawer->SetCurrentCameraPose(pKFcur->GetPose());
+-
+     mpAtlas->GetCurrentMap()->mvpKeyFrameOrigins.push_back(pKFini);
+ 
+     mState=OK;
+@@ -3780,13 +3766,6 @@ void Tracking::Reset(bool bLocMap)
+ {
+     Verbose::PrintMess("System Reseting", Verbose::VERBOSITY_NORMAL);
+ 
+-    if(mpViewer)
+-    {
+-        mpViewer->RequestStop();
+-        while(!mpViewer->isStopped())
+-            usleep(3000);
+-    }
+-
+     // Reset Local Mapping
+     if (!bLocMap)
+     {
+@@ -3831,22 +3810,12 @@ void Tracking::Reset(bool bLocMap)
+     mpLastKeyFrame = static_cast<KeyFrame*>(NULL);
+     mvIniMatches.clear();
+ 
+-    if(mpViewer)
+-        mpViewer->Release();
+-
+     Verbose::PrintMess("   End reseting! ", Verbose::VERBOSITY_NORMAL);
+ }
+ 
+ void Tracking::ResetActiveMap(bool bLocMap)
+ {
+     Verbose::PrintMess("Active map Reseting", Verbose::VERBOSITY_NORMAL);
+-    if(mpViewer)
+-    {
+-        mpViewer->RequestStop();
+-        while(!mpViewer->isStopped())
+-            usleep(3000);
+-    }
+-
+     Map* pMap = mpAtlas->GetCurrentMap();
+ 
+     if (!bLocMap)
+@@ -3922,9 +3891,6 @@ void Tracking::ResetActiveMap(bool bLocMap)
+ 
+     mbVelocity = false;
+ 
+-    if(mpViewer)
+-        mpViewer->Release();
+-
+     Verbose::PrintMess("   End reseting! ", Verbose::VERBOSITY_NORMAL);
+ }
+ 

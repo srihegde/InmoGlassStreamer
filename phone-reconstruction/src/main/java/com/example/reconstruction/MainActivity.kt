@@ -1,5 +1,8 @@
 package com.example.reconstruction
 
+import android.Manifest
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
@@ -15,6 +18,7 @@ import android.widget.ImageButton
 import android.widget.TextView
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -22,15 +26,24 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.isVisible
 import com.example.reconstruction.align.OrbFeatureMatcher
 import com.example.reconstruction.align.ScaleAligner
+import com.example.reconstruction.calibration.Calibration
+import com.example.reconstruction.calibration.CalibrationCheck
+import com.example.reconstruction.calibration.CalibrationStore
 import com.example.reconstruction.capture.CaptureCoordinator
 import com.example.reconstruction.depth.DepthEstimator
 import com.example.reconstruction.depth.DepthModel
 import com.example.reconstruction.depth.DepthModelUnavailable
 import com.example.reconstruction.depth.ProcessorChoiceStore
+import com.example.reconstruction.input.BluetoothStreamInput
+import com.example.reconstruction.input.InputKind
 import com.example.reconstruction.input.InputStatus
+import com.example.reconstruction.input.StreamInput
 import com.example.reconstruction.input.TcpStreamInput
+import com.example.reconstruction.logging.CaptureLogging
+import com.example.reconstruction.logging.UtilizationSampler
 import com.example.reconstruction.pipeline.ReconstructionPipeline
 import com.example.reconstruction.session.Banner
+import com.example.reconstruction.session.CaptureBanner
 import com.example.reconstruction.session.Phase
 import com.example.reconstruction.session.SessionController
 import com.example.reconstruction.session.SessionState
@@ -41,6 +54,11 @@ import com.example.reconstruction.settings.ReconSettings
 import com.example.reconstruction.settings.SettingsSheet
 import com.example.reconstruction.settings.SettingsStore
 import com.example.reconstruction.settings.SharedPreferencesStore
+import com.example.reconstruction.tracking.NativeSlam
+import com.example.reconstruction.tracking.OrbVocabulary
+import com.example.reconstruction.tracking.SlamSettingsWriter
+import com.example.reconstruction.tracking.Tracker
+import com.example.reconstruction.tracking.TrackingMode
 import com.example.reconstruction.video.FrameDecoder
 import com.example.reconstruction.viewer.ModelView
 import com.example.reconstruction.viewer.SceneSnapshot
@@ -49,6 +67,7 @@ import org.opencv.android.OpenCVLoader
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.time.OffsetDateTime
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
@@ -59,7 +78,17 @@ import kotlin.concurrent.thread
  * settings change the processor it runs on; Start waits for it. The gear opens the settings, while
  * no capture is running.
  *
- * To feed it, run tools/replay/replay.py on the Mac with the phone connected over USB. The launch
+ * The input is the one Settings chooses: the Mac's replay over USB (run tools/replay/replay.py on the
+ * Mac with the phone connected) or the glasses over Bluetooth, which needs the Nearby devices
+ * permission, asked for when that input starts. Start, Pause, Resume and Stop also drive the glasses'
+ * capture (see [CaptureCoordinator]); with the glasses, Start needs their calibration at the chosen
+ * resolution among the phone's calibrations (`calibration` in the app's external files). An input with
+ * motion data and no poses of its own (the glasses, or an EuRoC or OpenLORIS replay) is tracked on the
+ * phone by ORB-SLAM3, with the camera only or with the motion sensors too, as Settings' Tracking says.
+ * During the capture the banner asks the user to walk a few steps slowly until tracking starts, then,
+ * with the camera only, to keep moving while the depth model measures the map's scale, or says tracking
+ * is lost: to look back at what was scanned, or, once the tracker has gone on in a new map, to go back to
+ * a place already scanned, where ORB-SLAM3 merges the new map into the model's and fusion resumes. The launch
  * extra `--ez autostart true` starts capturing at the first frame with a pose and stops when the
  * input closes, fusing every keyframe candidate in order (for repeatable evaluation runs);
  * `--ez align_scale false` turns scale alignment off, to measure how much it helps, and
@@ -70,6 +99,10 @@ import kotlin.concurrent.thread
  *
  * Stop saves the model in the app's external files folder (`models`), unless the settings say not to:
  * then Done offers Save. If saving fails, Done says why and offers Retry.
+ *
+ * With Logging on, each capture also saves its run log in the app's external files (`runs/<runId>`), and
+ * Record only, offered next to Start whenever an input is connected, makes a capture that only streams
+ * and logs, for calibration recordings and link experiments: Done then names the log.
  */
 class MainActivity : AppCompatActivity(), CaptureCoordinator.Listener, SettingsSheet.Listener {
 
@@ -78,7 +111,13 @@ class MainActivity : AppCompatActivity(), CaptureCoordinator.Listener, SettingsS
 
     private lateinit var controller: SessionController
     private lateinit var coordinator: CaptureCoordinator
-    private lateinit var input: TcpStreamInput
+    private lateinit var logging: CaptureLogging
+    /** The running input, while the screen is visible and the chosen input can run. Main thread only. */
+    private var input: StreamInput? = null
+    private var started = false
+
+    /** The Bluetooth permission was refused; it is asked for again only when Glasses is chosen anew. Main thread only. */
+    private var bluetoothRefused = false
     private lateinit var settings: ReconSettings
     private lateinit var options: LaunchOptions
     private lateinit var choiceStore: ProcessorChoiceStore
@@ -108,6 +147,7 @@ class MainActivity : AppCompatActivity(), CaptureCoordinator.Listener, SettingsS
     private lateinit var inputBanner: TextView
     private lateinit var statsLine: TextView
     private lateinit var startButton: Button
+    private lateinit var recordOnlyButton: Button
     private lateinit var pauseButton: Button
     private lateinit var resumeButton: Button
     private lateinit var stopButton: Button
@@ -123,6 +163,31 @@ class MainActivity : AppCompatActivity(), CaptureCoordinator.Listener, SettingsS
 
     /** Main thread only. */
     private var saveState: CaptureCoordinator.SaveState = CaptureCoordinator.SaveState.None
+
+    private val calibrations: CalibrationStore? by lazy {
+        getExternalFilesDir(CalibrationStore.DIR_NAME)?.let(::CalibrationStore)
+    }
+
+    /** Asked at every status check; reads the store at most once a second for the same glasses and resolution. */
+    private val calibrationCheck = CalibrationCheck(
+        find = { id, w, h -> calibrations?.find(id, w, h) },
+        // A replay is tracked at its own Config's size once that has come (see CaptureTracking.plan).
+        resolution = { stream -> if (settings.input == InputKind.MAC && stream != null) stream else settings.stream.width to settings.stream.height },
+        clock = clock,
+    )
+
+    private val bluetoothPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        bluetoothRefused = !granted
+        if (granted) {
+            if (started) startInput()
+        } else {
+            Log.w(TAG, "Bluetooth permission refused; the glasses can't connect")
+        }
+        showBanner()
+    }
+
+    // The Bluetooth input keeps retrying, so it starts listening as soon as Bluetooth comes on.
+    private val enableBluetooth = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {}
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -157,10 +222,18 @@ class MainActivity : AppCompatActivity(), CaptureCoordinator.Listener, SettingsS
         settings = SettingsStore(prefs).load()
         choiceStore = ProcessorChoiceStore(prefs)
 
-        controller = SessionController(clock, autostart) { state ->
+        controller = SessionController(clock, autostart, logging = { settings.logging }) { state ->
             render(state)
             coordinator.onPhaseChanged(state)
         }
+        val nanoClock: () -> Long = SystemClock::elapsedRealtimeNanos
+        logging = CaptureLogging(
+            root = { getExternalFilesDir(null) },
+            nanoClock = nanoClock,
+            wallClock = OffsetDateTime::now,
+            appVersion = appVersion(),
+            samplerFactory = { UtilizationSampler.forApp(applicationContext, nanoClock) },
+        )
         coordinator = CaptureCoordinator(
             clock, controller, this,
             mainThread = { mainHandler.post(it) },
@@ -174,11 +247,16 @@ class MainActivity : AppCompatActivity(), CaptureCoordinator.Listener, SettingsS
             saveDepth = options.saveDepth,
             memoryBudgetBytes = options.memoryBudgetBytes,
             saverFactory = saverFactory(options.failSave),
+            nanoClock = nanoClock,
+            calibrationAvailable = calibrationCheck::has,
+            trackerFactory = ::openTracker,
+            findCalibration = { id, w, h -> calibrations?.find(id, w, h) },
+            logging = logging,
         )
-        input = TcpStreamInput(coordinator) { coordinator.newSession(::FrameDecoder) }
         openDepthModel(settings.processor)
 
         startButton.setOnClickListener { controller.start() }
+        recordOnlyButton.setOnClickListener { controller.startRecordOnly() }
         pauseButton.setOnClickListener { controller.pause() }
         resumeButton.setOnClickListener { controller.resume() }
         stopButton.setOnClickListener { controller.stop() }
@@ -211,7 +289,8 @@ class MainActivity : AppCompatActivity(), CaptureCoordinator.Listener, SettingsS
 
     override fun onStart() {
         super.onStart()
-        input.start()
+        started = true
+        startInput()
         mainHandler.post(ticker)
     }
 
@@ -228,7 +307,8 @@ class MainActivity : AppCompatActivity(), CaptureCoordinator.Listener, SettingsS
     override fun onStop() {
         mainHandler.removeCallbacks(ticker)
         controller.appBackgrounded()
-        input.stop()
+        started = false
+        stopInput()
         super.onStop()
     }
 
@@ -318,6 +398,17 @@ class MainActivity : AppCompatActivity(), CaptureCoordinator.Listener, SettingsS
         }
     }
 
+    /**
+     * ORB-SLAM3 for [calibration] at [fps] frames per second, tracking in [mode]. Its settings go to the
+     * cache, and the vocabulary is copied out of the APK the first time. Slow: the coordinator calls it
+     * off the main thread.
+     */
+    private fun openTracker(calibration: Calibration, fps: Int, mode: TrackingMode): Tracker {
+        val settingsFile = File(cacheDir, SLAM_SETTINGS_FILE)
+        settingsFile.writeText(SlamSettingsWriter.yaml(calibration, fps, mode))
+        return NativeSlam(OrbVocabulary.install(applicationContext).path, settingsFile.path, mode)
+    }
+
     /** [DepthEstimator.open], except that `fail_depth` makes an explicitly chosen processor fail. */
     private fun openModel(requested: Processor): DepthModel {
         if (options.failDepth && requested != Processor.AUTOMATIC) {
@@ -338,9 +429,40 @@ class MainActivity : AppCompatActivity(), CaptureCoordinator.Listener, SettingsS
         }
     }
 
+    /** Starts the input the settings choose, unless it is running. The glasses' needs the Bluetooth permission, asked for if need be. */
+    private fun startInput() {
+        if (input != null) return
+        val newInput = when (settings.input) {
+            InputKind.MAC -> TcpStreamInput(coordinator) { coordinator.newSession(::FrameDecoder) }
+            InputKind.GLASSES -> bluetoothInput() ?: return
+        }
+        input = newInput
+        newInput.start()
+    }
+
+    private fun stopInput() {
+        input?.stop()
+        input = null
+    }
+
+    /** The Bluetooth input, or null until the permission is granted or if the phone has no Bluetooth. Asks to turn Bluetooth on if it's off. */
+    private fun bluetoothInput(): StreamInput? {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+            if (!bluetoothRefused) bluetoothPermission.launch(Manifest.permission.BLUETOOTH_CONNECT)
+            return null
+        }
+        val adapter = getSystemService(BluetoothManager::class.java)?.adapter
+        if (adapter == null) {
+            Log.e(TAG, "This phone has no Bluetooth")
+            return null
+        }
+        if (!adapter.isEnabled) enableBluetooth.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+        return BluetoothStreamInput(adapter, coordinator) { coordinator.newSession(::FrameDecoder) }
+    }
+
     private fun showSettings() {
         if (!controller.state.settingsEnabled || supportFragmentManager.findFragmentByTag(SETTINGS_TAG) != null) return
-        SettingsSheet().showNow(supportFragmentManager, SETTINGS_TAG)
+        SettingsSheet.newInstance(coordinator.deviceId).showNow(supportFragmentManager, SETTINGS_TAG)
     }
 
     /** The settings can't change once a capture has started, which autostart can do while the sheet is open. */
@@ -348,27 +470,74 @@ class MainActivity : AppCompatActivity(), CaptureCoordinator.Listener, SettingsS
         (supportFragmentManager.findFragmentByTag(SETTINGS_TAG) as? SettingsSheet)?.dismissAllowingStateLoss()
     }
 
-    /** Settings apply at the next Start, except the processor: a new one reopens the depth model now. */
+    /**
+     * Settings apply at the next Start, except the processor, where a new one reopens the depth model
+     * now, the input, which is switched now, and Logging, which shows or hides Record only.
+     */
     override fun onSettingsChanged(settings: ReconSettings) {
         val processorChanged = settings.processor != this.settings.processor
+        val inputChanged = settings.input != this.settings.input
+        val loggingChanged = settings.logging != this.settings.logging
         this.settings = settings
-        if (processorChanged) {
-            openDepthModel(settings.processor)
+        if (inputChanged) {
+            bluetoothRefused = false
+            stopInput()
+            if (started) startInput()
+        }
+        if (processorChanged) openDepthModel(settings.processor)
+        if (processorChanged || inputChanged || loggingChanged) {
             showBanner()
             render(controller.state)
         }
     }
 
-    /** Which banner shows is decided by [StatusText.banner]. */
+    /**
+     * In READY, which banner shows is decided by [StatusText.banner], and the words depend on the input
+     * too; during a capture, by [captureBanner].
+     */
     private fun showBanner() {
-        val unavailable = depthUnavailable
-        inputBanner.text = when (StatusText.banner(lastInputStatus, noPosesForMs, depthOpening, unavailable != null)) {
-            Banner.DEPTH_UNAVAILABLE -> getString(R.string.depth_unavailable, SettingsSheet.processorName(this, unavailable!!))
-            Banner.NO_POSES -> getString(R.string.input_no_poses)
-            Banner.WAITING -> getString(R.string.input_waiting)
-            Banner.DEPTH_PREPARING -> getString(R.string.depth_preparing)
-            Banner.CONNECTED -> getString(R.string.input_connected)
+        val state = controller.state
+        if (state.phase != Phase.READY) {
+            captureBanner(state)?.let { inputBanner.text = it }
+            return
         }
+        val unavailable = depthUnavailable
+        val cameraError = state.cameraError
+        val glasses = settings.input == InputKind.GLASSES
+        val stream = settings.stream
+        val banner = StatusText.banner(
+            lastInputStatus, noPosesForMs, depthOpening, unavailable != null, settings.input, cameraError, state.trackerError,
+        )
+        inputBanner.text = when (banner) {
+            Banner.DEPTH_UNAVAILABLE -> getString(R.string.depth_unavailable, SettingsSheet.processorName(this, unavailable!!))
+            Banner.CAMERA_FAILED -> getString(R.string.glasses_camera_failed, cameraError)
+            Banner.TRACKER_FAILED -> getString(R.string.tracker_failed, state.trackerError)
+            Banner.NEEDS_CALIBRATION ->
+                getString(R.string.glasses_needs_calibration, getString(R.string.choice_resolution, stream.width, stream.height))
+            Banner.NO_POSES -> getString(R.string.input_no_poses)
+            Banner.NO_MOTION_DATA -> getString(R.string.glasses_no_motion_data)
+            Banner.WAITING -> getString(
+                when {
+                    !glasses -> R.string.input_waiting
+                    bluetoothRefused -> R.string.input_glasses_no_permission
+                    else -> R.string.input_glasses_waiting
+                },
+            )
+            Banner.DEPTH_PREPARING -> getString(R.string.depth_preparing)
+            Banner.CONNECTED -> getString(if (glasses) R.string.input_glasses_connected else R.string.input_connected)
+        }
+    }
+
+    /** The banner during a capture, if any (see [StatusText.captureBanner]). */
+    private fun captureBanner(state: SessionState): String? = when (StatusText.captureBanner(state)) {
+        CaptureBanner.CAMERA_STOPPED -> getString(R.string.glasses_camera_failed, state.cameraError)
+        CaptureBanner.TRACKING_STARTING -> getString(R.string.tracking_starting)
+        CaptureBanner.MEASURING_SCALE -> getString(R.string.measuring_scale)
+        CaptureBanner.TRACKING_LOST -> getString(R.string.tracking_lost)
+        CaptureBanner.TRACKING_NEW_MAP -> getString(R.string.tracking_new_map)
+        CaptureBanner.TRACKING_STOPPED -> getString(R.string.tracking_stopped)
+        CaptureBanner.LOGGING_STOPPED -> getString(R.string.logging_stopped)
+        null -> null
     }
 
     /**
@@ -395,35 +564,41 @@ class MainActivity : AppCompatActivity(), CaptureCoordinator.Listener, SettingsS
         if (!state.settingsEnabled) closeSettings()
 
         emptyState.isVisible = phase == Phase.READY
-        inputBanner.isVisible = phase == Phase.READY
-        hint.isVisible = phase != Phase.READY
-        statsLine.isVisible = phase != Phase.READY
+        // Also during a capture, to say why the glasses' camera stopped or what the tracker needs.
+        inputBanner.isVisible = phase == Phase.READY || captureBanner(state) != null
+        showBanner()
+        // A record-only capture has no model to look at or count.
+        hint.isVisible = phase != Phase.READY && !state.recordOnly
+        statsLine.isVisible = phase != Phase.READY && !state.recordOnly
         showStats(state)
 
         startButton.isVisible = phase == Phase.READY
         startButton.isEnabled = state.canStart && depthModel != null && !depthOpening
+        recordOnlyButton.isVisible = controller.canRecordOnly
         pauseButton.isVisible = phase == Phase.CAPTURING
         resumeButton.isVisible = phase == Phase.PAUSED
         stopButton.isVisible = phase == Phase.CAPTURING || phase == Phase.PAUSED
-        sendButton.isVisible = phase == Phase.DONE
+        sendButton.isVisible = phase == Phase.DONE && !state.recordOnly
         newCaptureButton.isVisible = phase == Phase.DONE
-        showSaveState(phase)
+        showSaveState(state)
 
         modelView.setInsetFrozen(phase == Phase.PAUSED)
     }
 
     /**
-     * In Done: "Saving…", where the model was saved, or why it wasn't, with Save or Retry to match.
-     * New capture waits while saving: it would throw the model away before it is written.
+     * In Done: "Saving…", where the model was saved, or why it wasn't, with Save or Retry to match; after
+     * Record only, where the log was saved. New capture waits while saving: it would throw the model away
+     * before it is written.
      */
-    private fun showSaveState(phase: Phase) {
-        val done = phase == Phase.DONE
+    private fun showSaveState(session: SessionState) {
+        val done = session.phase == Phase.DONE
         val state = saveState
         val line = when (state) {
             CaptureCoordinator.SaveState.Saving -> getString(R.string.saving)
             is CaptureCoordinator.SaveState.Saved -> getString(R.string.saved_as, state.fileName)
             is CaptureCoordinator.SaveState.Failed -> getString(R.string.save_failed, state.message)
-            CaptureCoordinator.SaveState.None, CaptureCoordinator.SaveState.Unsaved -> null
+            CaptureCoordinator.SaveState.None, CaptureCoordinator.SaveState.Unsaved ->
+                logging.lastRunName?.takeIf { session.recordOnly }?.let { getString(R.string.log_saved_as, it) }
         }
         savedLine.isVisible = done && line != null
         savedLine.text = line
@@ -457,6 +632,7 @@ class MainActivity : AppCompatActivity(), CaptureCoordinator.Listener, SettingsS
         inputBanner = findViewById(R.id.input_banner)
         statsLine = findViewById(R.id.stats)
         startButton = findViewById(R.id.start_button)
+        recordOnlyButton = findViewById(R.id.record_only_button)
         pauseButton = findViewById(R.id.pause_button)
         resumeButton = findViewById(R.id.resume_button)
         stopButton = findViewById(R.id.stop_button)
@@ -470,6 +646,7 @@ class MainActivity : AppCompatActivity(), CaptureCoordinator.Listener, SettingsS
         const val TAG = "MainActivity"
         const val MODELS_DIR = "models"
         const val SETTINGS_TAG = "settings"
+        const val SLAM_SETTINGS_FILE = "orbslam3-settings.yaml"
         const val TICK_MS = 250L
         const val DISABLED_ALPHA = 0.35f
     }

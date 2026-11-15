@@ -2,3 +2,4 @@ numpy
 pillow
 scipy
 pytest
+opencv-contrib-python

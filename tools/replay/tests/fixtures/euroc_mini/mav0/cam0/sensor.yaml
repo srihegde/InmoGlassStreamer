@@ -1,0 +1,20 @@
+# General sensor definitions.
+sensor_type: camera
+comment: made-up cam0 for the converter tests (same layout as EuRoC's)
+
+# Sensor extrinsics wrt. the body-frame. A turn of 90 degrees about z, then a shift.
+T_BS:
+  cols: 4
+  rows: 4
+  data: [0.0, -1.0, 0.0, 0.1,
+         1.0, 0.0, 0.0, 0.02,
+         0.0, 0.0, 1.0, -0.03,
+         0.0, 0.0, 0.0, 1.0]
+
+# Camera specific definitions.
+rate_hz: 20
+resolution: [64, 48]
+camera_model: pinhole
+intrinsics: [60.0, 61.0, 32.5, 24.25] #fu, fv, cu, cv
+distortion_model: radial-tangential
+distortion_coefficients: [-0.25, 0.0625, 0.0009765625, -0.001953125]

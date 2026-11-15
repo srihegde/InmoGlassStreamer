@@ -68,6 +68,26 @@ class FrameQueuePolicyTest {
     }
 
     @Test
+    fun countsQueuedAndDroppedFrames() {
+        policy.offer(config)
+        fillQueue()
+        assertEquals(3, policy.queuedFrameCount)
+        assertEquals(0L, policy.droppedFrameCount)
+
+        policy.offer(frame(4))
+        policy.offer(frame(5))
+        assertEquals(0, policy.queuedFrameCount)
+        assertEquals("three queued, the arriving one, then one while awaiting a keyframe", 5L, policy.droppedFrameCount)
+
+        policy.offer(keyframe(6))
+        assertEquals(config, policy.poll())
+        assertEquals(1, policy.queuedFrameCount)
+        policy.poll()
+        assertEquals(0, policy.queuedFrameCount)
+        assertEquals(5L, policy.droppedFrameCount)
+    }
+
+    @Test
     fun takeReturnsQueuedMessage() {
         policy.offer(keyframe(1))
 

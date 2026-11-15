@@ -11,6 +11,7 @@
             <option value="$PROJECT_DIR$" />
             <option value="$PROJECT_DIR$/glass-transmitter" />
             <option value="$PROJECT_DIR$/phone-receiver" />
+            <option value="$PROJECT_DIR$/phone-reconstruction" />
             <option value="$PROJECT_DIR$/stream-core" />
           </set>
         </option>

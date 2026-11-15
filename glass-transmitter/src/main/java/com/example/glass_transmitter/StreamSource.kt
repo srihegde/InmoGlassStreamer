@@ -3,31 +3,38 @@ package com.example.glass_transmitter
 import com.example.streamcore.H264Encoder
 import com.example.streamcore.StreamMessage
 
-/** Produces the H.264 stream: the camera, or the bundled test images. */
-interface StreamSource {
+/**
+ * Produces a capture's H.264 stream, at the settings [start] is given, into the output it is given
+ * with them: a [StreamMessage.Config] first, then codec config and frames. Camera 0
+ * ([Camera2Source]) or the bundled test images ([TestFrameSource]).
+ */
+interface StreamSource : CameraPort {
 
-    /**
-     * Starts producing messages into [sink]: a [StreamMessage.Config] first, then codec config and
-     * frames. [onError] reports a failure that should end the session. Call on the main thread.
-     */
-    fun start(sink: (StreamMessage) -> Unit, onError: (Exception) -> Unit)
-
-    /** Stops producing and releases the encoder. Safe to call when not started. Main thread. */
-    fun stop()
-
-    /** Asks for the next frame to be a keyframe. Any thread. */
+    /** Asks for the next frame to be a keyframe, e.g. after the send queue dropped frames. Any thread. */
     fun requestKeyframe()
+
+    /** Frees what the source keeps between captures. Call once, when it is no longer needed. */
+    fun release()
 }
 
-/** Forwards encoder output into a stream [sink] as protocol messages. */
+/**
+ * Forwards encoder output into a stream [sink] as protocol messages, noting in [timing] when each
+ * frame entered and left the encoder.
+ */
 internal fun encoderListener(
     sink: (StreamMessage) -> Unit,
+    timing: FrameTimingTracker,
+    clock: () -> Long,
     reportError: (Exception) -> Unit,
 ) = object : H264Encoder.Listener {
     override fun onCodecConfig(data: ByteArray) = sink(StreamMessage.CodecConfig(data))
 
-    override fun onFrame(isKeyframe: Boolean, presentationTimeUs: Long, data: ByteArray) =
+    override fun onFrameQueued(presentationTimeUs: Long) = timing.onEncodeIn(presentationTimeUs, clock())
+
+    override fun onFrame(isKeyframe: Boolean, presentationTimeUs: Long, data: ByteArray) {
+        timing.onEncodeOut(presentationTimeUs, clock(), data.size, isKeyframe)
         sink(StreamMessage.Frame(isKeyframe, presentationTimeUs, data))
+    }
 
     override fun onError(error: Exception) = reportError(error)
 }

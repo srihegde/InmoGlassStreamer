@@ -1,0 +1,56 @@
+{
+  "schema": 1,
+  "deviceId": "glasses-1",
+  "width": 640,
+  "height": 480,
+  "fx": 458.654,
+  "fy": 457.296,
+  "cx": 320.5,
+  "cy": 240.25,
+  "distortion": {
+    "model": "radtan",
+    "k1": -0.2834,
+    "k2": 0.0739,
+    "p1": 0.00019,
+    "p2": 1.7e-05,
+    "k3": 0.0
+  },
+  "T_imu_cam": [
+    [
+      0.0,
+      -1.0,
+      0.0,
+      0.01
+    ],
+    [
+      1.0,
+      0.0,
+      0.0,
+      -0.02
+    ],
+    [
+      0.0,
+      0.0,
+      1.0,
+      0.005
+    ],
+    [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "timeOffsetS": 0.0035,
+  "imu": {
+    "rateHz": 400,
+    "gyroNoiseDensity": 0.00017,
+    "gyroRandomWalk": 1.9e-05,
+    "accelNoiseDensity": 0.002,
+    "accelRandomWalk": 0.003,
+    "isDefault": true
+  },
+  "reprojectionErrorPx": 0.21,
+  "source": "test fixture",
+  "createdAt": "2026-10-30T12:00:00+00:00"
+}

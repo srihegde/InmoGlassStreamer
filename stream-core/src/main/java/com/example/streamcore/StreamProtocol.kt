@@ -15,6 +15,12 @@ object StreamProtocol {
     /** Largest payload either side sends or accepts. */
     const val MAX_PAYLOAD_BYTES = 1 shl 20
 
+    /** Most samples one [StreamMessage.ImuBatch] may carry. */
+    const val MAX_IMU_SAMPLES = 512
+
+    /** Longest [StreamMessage.CaptureStatus] message, in UTF-8 bytes. */
+    const val MAX_STATUS_MESSAGE_BYTES = 256
+
     // Encoder settings, sized for Bluetooth Classic's roughly 1-2 Mbps. Tune them here only.
     const val TARGET_WIDTH = 320
     const val TARGET_HEIGHT = 240

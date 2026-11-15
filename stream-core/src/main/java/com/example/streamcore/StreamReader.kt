@@ -49,6 +49,23 @@ class StreamReader(input: InputStream) {
                 StreamMessage.TYPE_CAMERA_INTRINSICS -> return parseIntrinsics(payload)
                 StreamMessage.TYPE_CAMERA_POSE -> return parsePose(payload)
                 StreamMessage.TYPE_SESSION_INFO -> return parseSessionInfo(payload)
+                StreamMessage.TYPE_DEVICE_INFO ->
+                    return StreamMessage.DeviceInfo(parseJson("DeviceInfo", payload, StreamMessage.MAX_JSON_BYTES))
+                StreamMessage.TYPE_IMU_BATCH -> return parseImuBatch(payload)
+                StreamMessage.TYPE_FRAME_TIMING -> return parseFrameTiming(payload)
+                StreamMessage.TYPE_GLASSES_STATS ->
+                    return StreamMessage.GlassesStats(parseJson("GlassesStats", payload, StreamMessage.MAX_JSON_BYTES))
+                StreamMessage.TYPE_CLOCK_PONG -> return parseClockPong(payload)
+                StreamMessage.TYPE_CAPTURE_STATUS -> return parseCaptureStatus(payload)
+                StreamMessage.TYPE_CALIBRATION_INFO ->
+                    return StreamMessage.CalibrationInfo(
+                        parseJson("CalibrationInfo", payload, StreamMessage.MAX_CALIBRATION_JSON_BYTES)
+                    )
+                StreamMessage.TYPE_START_CAPTURE -> return parseStartCapture(payload)
+                StreamMessage.TYPE_PAUSE_CAPTURE -> return StreamMessage.PauseCapture(parseRunId("PauseCapture", payload))
+                StreamMessage.TYPE_RESUME_CAPTURE -> return StreamMessage.ResumeCapture(parseRunId("ResumeCapture", payload))
+                StreamMessage.TYPE_STOP_CAPTURE -> return StreamMessage.StopCapture(parseRunId("StopCapture", payload))
+                StreamMessage.TYPE_CLOCK_PING -> return parseClockPing(payload)
                 // Unknown type: its payload is already read and dropped, so go on to the next message.
                 else -> Unit
             }
@@ -151,17 +168,156 @@ class StreamReader(input: InputStream) {
         val upY = data.readFinite("upY")
         val upZ = data.readFinite("upZ")
         requireUnitLength("Up vector", upX, upY, upZ)
-        val description = try {
+        val description = decodeUtf8(
+            "SessionInfo description", payload, StreamMessage.SESSION_INFO_HEADER_BYTES, descriptionBytes,
+        )
+        return StreamMessage.SessionInfo(upX, upY, upZ, description)
+    }
+
+    /** The JSON text of a payload that is nothing else. It is checked as UTF-8 but not parsed. */
+    private fun parseJson(name: String, payload: ByteArray, maxBytes: Int): String {
+        if (payload.size > maxBytes) {
+            throw ProtocolException("$name payload is ${payload.size} bytes, over the $maxBytes-byte limit")
+        }
+        return decodeUtf8("$name JSON", payload, 0, payload.size)
+    }
+
+    private fun parseImuBatch(payload: ByteArray): StreamMessage.ImuBatch {
+        if (payload.size < StreamMessage.IMU_BATCH_HEADER_BYTES) {
+            throw ProtocolException("ImuBatch payload is ${payload.size} bytes, shorter than its header")
+        }
+        val data = DataInputStream(payload.inputStream())
+        val count = data.readUnsignedShort()
+        if (count < 1 || count > StreamMessage.MAX_IMU_SAMPLES) {
+            throw ProtocolException("ImuBatch has $count samples, expected 1..${StreamMessage.MAX_IMU_SAMPLES}")
+        }
+        val expected = StreamMessage.IMU_BATCH_HEADER_BYTES + count * StreamMessage.IMU_SAMPLE_BYTES
+        if (payload.size != expected) {
+            throw ProtocolException("ImuBatch payload is ${payload.size} bytes, expected $expected for $count samples")
+        }
+        val samples = List(count) {
+            val kindWire = data.readUnsignedByte()
+            val kind = ImuKind.fromWire(kindWire) ?: throw ProtocolException("Unknown IMU kind $kindWire")
+            val timestampNs = data.readLong()
+            ImuSample(kind, timestampNs, data.readFinite("x"), data.readFinite("y"), data.readFinite("z"))
+        }
+        return StreamMessage.ImuBatch(samples)
+    }
+
+    private fun parseFrameTiming(payload: ByteArray): StreamMessage.FrameTiming {
+        if (payload.size != StreamMessage.FRAME_TIMING_PAYLOAD_BYTES) {
+            throw ProtocolException(
+                "FrameTiming payload is ${payload.size} bytes, expected ${StreamMessage.FRAME_TIMING_PAYLOAD_BYTES}"
+            )
+        }
+        val data = DataInputStream(payload.inputStream())
+        val ptsUs = data.readLong()
+        val sensorNs = data.readLong()
+        val arrivalNs = data.readLong()
+        val encodeInNs = data.readLong()
+        val encodeOutNs = data.readLong()
+        val enqueueNs = data.readLong()
+        val writeStartNs = data.readLong()
+        val writeEndNs = data.readLong()
+        // An unsigned size of 2^31 or more doesn't fit an Int.
+        val sizeBytes = data.readInt()
+        val flags = data.readUnsignedByte()
+        if (sizeBytes < 0) throw ProtocolException("FrameTiming size is over ${Int.MAX_VALUE} bytes")
+        return StreamMessage.FrameTiming(
+            ptsUs, sensorNs, arrivalNs, encodeInNs, encodeOutNs, enqueueNs, writeStartNs, writeEndNs,
+            sizeBytes, keyframe = flags and StreamMessage.FLAG_KEYFRAME != 0,
+        )
+    }
+
+    private fun parseClockPong(payload: ByteArray): StreamMessage.ClockPong {
+        if (payload.size != StreamMessage.CLOCK_PONG_PAYLOAD_BYTES) {
+            throw ProtocolException(
+                "ClockPong payload is ${payload.size} bytes, expected ${StreamMessage.CLOCK_PONG_PAYLOAD_BYTES}"
+            )
+        }
+        val data = DataInputStream(payload.inputStream())
+        return StreamMessage.ClockPong(data.readInt(), data.readLong(), data.readLong(), data.readLong())
+    }
+
+    private fun parseClockPing(payload: ByteArray): StreamMessage.ClockPing {
+        if (payload.size != StreamMessage.CLOCK_PING_PAYLOAD_BYTES) {
+            throw ProtocolException(
+                "ClockPing payload is ${payload.size} bytes, expected ${StreamMessage.CLOCK_PING_PAYLOAD_BYTES}"
+            )
+        }
+        val data = DataInputStream(payload.inputStream())
+        return StreamMessage.ClockPing(data.readInt(), data.readLong())
+    }
+
+    private fun parseCaptureStatus(payload: ByteArray): StreamMessage.CaptureStatus {
+        val data = DataInputStream(payload.inputStream())
+        if (data.available() < 1) throw ProtocolException("CaptureStatus payload is empty")
+        val stateWire = data.readUnsignedByte()
+        val state = CaptureState.fromWire(stateWire) ?: throw ProtocolException("Unknown capture state $stateWire")
+        val runId = data.readString("CaptureStatus run id", StreamMessage.MAX_RUN_ID_BYTES)
+        val message = data.readString("CaptureStatus message", StreamMessage.MAX_STATUS_MESSAGE_BYTES)
+        data.requireNoMoreBytes("CaptureStatus")
+        return StreamMessage.CaptureStatus(state, runId, message)
+    }
+
+    private fun parseStartCapture(payload: ByteArray): StreamMessage.StartCapture {
+        val data = DataInputStream(payload.inputStream())
+        val runId = data.readString("StartCapture run id", StreamMessage.MAX_RUN_ID_BYTES)
+        if (data.available() != StreamMessage.START_SETTINGS_BYTES) {
+            throw ProtocolException(
+                "StartCapture has ${data.available()} bytes of settings, expected ${StreamMessage.START_SETTINGS_BYTES}"
+            )
+        }
+        val width = data.readUnsignedShort()
+        val height = data.readUnsignedShort()
+        val fps = data.readUnsignedByte()
+        // The two 32-bit values are read as signed, so one of 2^31 or more is rejected with the zeros.
+        val bitrateBps = data.readInt()
+        val keyframeIntervalMs = data.readInt()
+        val imuRateHz = data.readUnsignedShort()
+        if (width <= 0 || height <= 0) throw ProtocolException("Invalid capture size ${width}x$height")
+        if (fps <= 0) throw ProtocolException("Invalid frame rate $fps")
+        if (bitrateBps <= 0) throw ProtocolException("Invalid bitrate $bitrateBps")
+        if (keyframeIntervalMs <= 0) throw ProtocolException("Invalid keyframe interval $keyframeIntervalMs")
+        if (imuRateHz <= 0) throw ProtocolException("Invalid IMU rate $imuRateHz")
+        return StreamMessage.StartCapture(
+            runId, StreamSettings(width, height, fps, bitrateBps, keyframeIntervalMs, imuRateHz),
+        )
+    }
+
+    /** The run id a pause, resume or stop names: the whole payload is the one string. */
+    private fun parseRunId(name: String, payload: ByteArray): String {
+        val data = DataInputStream(payload.inputStream())
+        val runId = data.readString("$name run id", StreamMessage.MAX_RUN_ID_BYTES)
+        data.requireNoMoreBytes(name)
+        return runId
+    }
+
+    /** A string of up to [maxBytes] UTF-8 bytes behind a 2-byte length. */
+    private fun DataInputStream.readString(what: String, maxBytes: Int): String {
+        if (available() < 2) throw ProtocolException("$what is missing its length")
+        val length = readUnsignedShort()
+        if (length > maxBytes) throw ProtocolException("$what is $length bytes, over the $maxBytes-byte limit")
+        if (available() < length) throw ProtocolException("$what is cut short: $length bytes expected")
+        val bytes = ByteArray(length)
+        readFully(bytes)
+        return decodeUtf8(what, bytes, 0, length)
+    }
+
+    private fun DataInputStream.requireNoMoreBytes(name: String) {
+        if (available() != 0) throw ProtocolException("$name payload has ${available()} bytes after its last field")
+    }
+
+    private fun decodeUtf8(what: String, bytes: ByteArray, offset: Int, length: Int): String =
+        try {
             Charsets.UTF_8.newDecoder()
                 .onMalformedInput(CodingErrorAction.REPORT)
                 .onUnmappableCharacter(CodingErrorAction.REPORT)
-                .decode(ByteBuffer.wrap(payload, StreamMessage.SESSION_INFO_HEADER_BYTES, descriptionBytes))
+                .decode(ByteBuffer.wrap(bytes, offset, length))
                 .toString()
         } catch (e: CharacterCodingException) {
-            throw ProtocolException("SessionInfo description is not valid UTF-8")
+            throw ProtocolException("$what is not valid UTF-8")
         }
-        return StreamMessage.SessionInfo(upX, upY, upZ, description)
-    }
 
     private fun DataInputStream.readFinite(name: String): Float {
         val value = readFloat()

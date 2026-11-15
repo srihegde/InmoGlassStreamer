@@ -1,0 +1,196 @@
+diff --git a/include/Atlas.h b/include/Atlas.h
+index ab492d3..3e03c1d 100644
+--- a/include/Atlas.h
++++ b/include/Atlas.h
+@@ -48,6 +48,19 @@ class Pinhole;
+ //BOOST_CLASS_EXPORT_GUID(Pinhole, "Pinhole")
+ //BOOST_CLASS_EXPORT_GUID(KannalaBrandt8, "KannalaBrandt8")
+ 
++// A merge of the active map into another map, as LoopClosing records it: for ActiveMapStatus.
++struct MapMerge
++{
++    int count = 0;                    // merges started so far
++    bool finished = false;            // the latest one has finished
++    long unsigned int fromId = 0;     // the active map's id before the merge, which the merged map keeps
++    long unsigned int intoId = 0;     // the other map's id before the merge
++    double scale = 1.0;               // a distance in the merged map over the same one in the active map before
++    // The two maps' first keyframes before the merge (keyframes are never freed while the System runs).
++    KeyFrame* pIntoOrigin = NULL;
++    KeyFrame* pFromOrigin = NULL;
++};
++
+ class Atlas
+ {
+ #ifdef ORBSLAM3_WITH_SERIALIZATION
+@@ -143,6 +156,13 @@ public:
+ 
+     long unsigned int GetNumLivedMP();
+ 
++    // Loop closing merges the active map into another one: NoteMergeStarted as the active map changes
++    // frame, NoteMergeFinished once the merge is done. GetLastMerge is the latest.
++    void NoteMergeStarted(long unsigned int fromId, long unsigned int intoId, double scale, KeyFrame* pFromOrigin,
++                          KeyFrame* pIntoOrigin);
++    void NoteMergeFinished();
++    MapMerge GetLastMerge();
++
+ protected:
+ 
+     std::set<Map*> mspMaps;
+@@ -166,6 +186,9 @@ protected:
+     // Mutex
+     std::mutex mMutexAtlas;
+ 
++    MapMerge mLastMerge;
++    std::mutex mMutexMerge;
++
+ 
+ }; // class Atlas
+ 
+diff --git a/include/Map.h b/include/Map.h
+index ffa7b69..cb29b55 100644
+--- a/include/Map.h
++++ b/include/Map.h
+@@ -234,6 +234,25 @@ struct ActiveMapStatus
+     // read with frameTcw. At most kMaxTrackedPoints, spread evenly over the keypoints when there are more.
+     std::vector<Eigen::Vector3f> trackedPoints;
+     static constexpr int kMaxTrackedPoints = 1000;
++    // The latest merge of the active map into another map (LoopClosing::MergeLocal or MergeLocal2), if any:
++    // how many merges have started, whether the latest has finished, and the two maps' ids before it. The
++    // merged map holds both; it is the other map's object with mergeFromId as its id (MergeLocal,
++    // monocular), or the active map's object moved into the other map's frame (MergeLocal2, inertial).
++    // mergeScale is the merge's change of units: a distance in the merged map over the same distance in the
++    // "from" map before (1/s of MergeLocal's Sim3, s of MergeLocal2's). The two maps' first keyframes as
++    // they were before the merge, wherever they are now, while they aren't bad: in the active map their
++    // poses are read with frameTcw; in a stored map they don't change.
++    int mergeCount = 0;
++    bool mergeFinished = false;
++    long unsigned int mergeFromId = 0;
++    long unsigned int mergeIntoId = 0;
++    double mergeScale = 1.0;
++    bool hasMergeIntoOriginKF = false;
++    long unsigned int mergeIntoOriginKFId = 0;
++    Sophus::SE3f mergeIntoOriginKFTcw;    // the other map's first keyframe, world to camera
++    bool hasMergeFromOriginKF = false;
++    long unsigned int mergeFromOriginKFId = 0;
++    Sophus::SE3f mergeFromOriginKFTcw;    // the merged active map's first keyframe, world to camera
+ };
+ 
+ } //namespace ORB_SLAM3
+diff --git a/src/Atlas.cc b/src/Atlas.cc
+index 6cb35c4..ec928d2 100644
+--- a/src/Atlas.cc
++++ b/src/Atlas.cc
+@@ -409,4 +409,29 @@ map<long unsigned int, KeyFrame*> Atlas::GetAtlasKeyframes()
+     return mpIdKFs;
+ }
+ 
++void Atlas::NoteMergeStarted(long unsigned int fromId, long unsigned int intoId, double scale, KeyFrame* pFromOrigin,
++                             KeyFrame* pIntoOrigin)
++{
++    unique_lock<mutex> lock(mMutexMerge);
++    mLastMerge.count++;
++    mLastMerge.finished = false;
++    mLastMerge.fromId = fromId;
++    mLastMerge.intoId = intoId;
++    mLastMerge.scale = scale;
++    mLastMerge.pFromOrigin = pFromOrigin;
++    mLastMerge.pIntoOrigin = pIntoOrigin;
++}
++
++void Atlas::NoteMergeFinished()
++{
++    unique_lock<mutex> lock(mMutexMerge);
++    mLastMerge.finished = true;
++}
++
++MapMerge Atlas::GetLastMerge()
++{
++    unique_lock<mutex> lock(mMutexMerge);
++    return mLastMerge;
++}
++
+ } //namespace ORB_SLAM3
+diff --git a/src/LoopClosing.cc b/src/LoopClosing.cc
+index 546ffaf..7a5d268 100644
+--- a/src/LoopClosing.cc
++++ b/src/LoopClosing.cc
+@@ -1552,6 +1552,10 @@ void LoopClosing::MergeLocal()
+         mpAtlas->ChangeMap(pMergeMap);
+         mpAtlas->SetMapBad(pCurrentMap);
+         pMergeMap->IncreaseChangeIndex();
++        // From here the active map is pMergeMap, in its own frame, under the current map's id. The current map's
++        // keyframes are moved into it with mg2oMergeScw's Sim3: their distances are divided by its scale.
++        mpAtlas->NoteMergeStarted(pCurrentMap->GetId(), pMergeMap->GetId(), 1.0 / mg2oMergeScw.scale(),
++                                  pCurrentMap->GetOriginKF(), pMergeMap->GetOriginKF());
+         //TODO for debug
+         pMergeMap->ChangeId(pCurrentMap->GetId());
+ 
+@@ -1778,6 +1782,7 @@ void LoopClosing::MergeLocal()
+     pMergeMap->IncreaseChangeIndex();
+ 
+     mpAtlas->RemoveBadMaps();
++    mpAtlas->NoteMergeFinished();
+ 
+ }
+ 
+@@ -1837,6 +1842,10 @@ void LoopClosing::MergeLocal2()
+         Sophus::SE3f T_on(mSold_new.rotation().cast<float>(), mSold_new.translation().cast<float>());
+ 
+         unique_lock<mutex> lock(mpAtlas->GetCurrentMap()->mMutexMapUpdate);
++        // From here the active map moves into pMergeMap's frame, scaled by s_on and keeping its id, and then takes
++        // its keyframes.
++        mpAtlas->NoteMergeStarted(pCurrentMap->GetId(), pMergeMap->GetId(), s_on, pCurrentMap->GetOriginKF(),
++                                  pMergeMap->GetOriginKF());
+ 
+         //cout << "KFs before empty: " << mpAtlas->GetCurrentMap()->KeyFramesInMap() << endl;
+         mpLocalMapper->EmptyQueue();
+@@ -2043,6 +2052,7 @@ void LoopClosing::MergeLocal2()
+     // TODO Check: If new map is too small, we suppose that not informaiton can be propagated from new to old map
+     if (numKFnew<10){
+         mpLocalMapper->Release();
++        mpAtlas->NoteMergeFinished();
+         return;
+     }
+ 
+@@ -2063,6 +2073,7 @@ void LoopClosing::MergeLocal2()
+ 
+     // Release Local Mapping.
+     mpLocalMapper->Release();
++    mpAtlas->NoteMergeFinished();
+ 
+ 
+     return;
+diff --git a/src/Tracking.cc b/src/Tracking.cc
+index aaab4a9..68227f6 100644
+--- a/src/Tracking.cc
++++ b/src/Tracking.cc
+@@ -1834,6 +1834,29 @@ void Tracking::RecordActiveMapStatus()
+             status.originKFId = pOrigin->mnId;
+             status.originKFTcw = pOrigin->GetPose();
+         }
++        // The latest merge, and the two maps' first keyframes while they aren't bad (culled since). They are
++        // read wherever they are: in this map, under its update lock with the frame; in a stored map (this map
++        // was lost after the merge), whose keyframes no longer move.
++        const MapMerge merge = mpAtlas->GetLastMerge();
++        status.mergeCount = merge.count;
++        status.mergeFinished = merge.finished;
++        status.mergeFromId = merge.fromId;
++        status.mergeIntoId = merge.intoId;
++        status.mergeScale = merge.scale;
++        KeyFrame* pIntoOrigin = merge.pIntoOrigin;
++        if(pIntoOrigin && !pIntoOrigin->isBad())
++        {
++            status.hasMergeIntoOriginKF = true;
++            status.mergeIntoOriginKFId = pIntoOrigin->mnId;
++            status.mergeIntoOriginKFTcw = pIntoOrigin->GetPose();
++        }
++        KeyFrame* pFromOrigin = merge.pFromOrigin;
++        if(pFromOrigin && !pFromOrigin->isBad())
++        {
++            status.hasMergeFromOriginKF = true;
++            status.mergeFromOriginKFId = pFromOrigin->mnId;
++            status.mergeFromOriginKFTcw = pFromOrigin->GetPose();
++        }
+     }
+     mActiveMapStatus = status;
+ }

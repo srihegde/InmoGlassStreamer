@@ -1,0 +1,117 @@
+diff --git a/include/Map.h b/include/Map.h
+index f3ee878..ffa7b69 100644
+--- a/include/Map.h
++++ b/include/Map.h
+@@ -229,6 +229,11 @@ struct ActiveMapStatus
+     long unsigned int originKFId = 0;
+     Sophus::SE3f originKFTcw;         // the map's first keyframe, world to camera
+     Sophus::SE3f frameTcw;            // the frame, world to camera, when frameTracked: read with originKFTcw
++    // When frameTracked and Tracking was asked for them (SetRecordTrackedPoints): the frame's tracked map
++    // points, each as its undistorted keypoint (u, v, in pixels) and its depth in the frame's camera (z),
++    // read with frameTcw. At most kMaxTrackedPoints, spread evenly over the keypoints when there are more.
++    std::vector<Eigen::Vector3f> trackedPoints;
++    static constexpr int kMaxTrackedPoints = 1000;
+ };
+ 
+ } //namespace ORB_SLAM3
+diff --git a/include/System.h b/include/System.h
+index 08569af..169f6e2 100644
+--- a/include/System.h
++++ b/include/System.h
+@@ -179,6 +179,8 @@ public:
+     // The active map as the most recent frame left it: its id, how far its IMU initialisation has
+     // got, and its first keyframe's pose, consistent with that frame's pose.
+     ActiveMapStatus GetActiveMapStatus();
++    // Whether GetActiveMapStatus also holds the frame's tracked map points, from the next frame on.
++    void SetRecordTrackedPoints(bool bRecord);
+     std::vector<MapPoint*> GetTrackedMapPoints();
+     std::vector<cv::KeyPoint> GetTrackedKeyPointsUn();
+ 
+diff --git a/include/Tracking.h b/include/Tracking.h
+index 973db0a..4e1e690 100644
+--- a/include/Tracking.h
++++ b/include/Tracking.h
+@@ -106,6 +106,8 @@ public:
+ 
+     // The active map as the last frame left it.
+     ActiveMapStatus GetActiveMapStatus();
++    // Whether the status also holds the frame's tracked map points (off by default).
++    void SetRecordTrackedPoints(bool bRecord);
+ 
+ #ifdef REGISTER_LOOP
+     void RequestStop();
+@@ -199,6 +201,7 @@ protected:
+     // Records mActiveMapStatus; Track calls it on return while it still holds the map.
+     void RecordActiveMapStatus();
+     ActiveMapStatus mActiveMapStatus;
++    bool mbRecordTrackedPoints = false;
+ 
+     // Map initialization for stereo and RGB-D
+     void StereoInitialization();
+diff --git a/src/System.cc b/src/System.cc
+index 82a5940..255e1ef 100644
+--- a/src/System.cc
++++ b/src/System.cc
+@@ -1364,6 +1364,12 @@ ActiveMapStatus System::GetActiveMapStatus()
+     return mActiveMapStatus;
+ }
+ 
++void System::SetRecordTrackedPoints(bool bRecord)
++{
++    // Read by Tracking on the thread that calls TrackMonocular (or stereo or RGBD): call it from there.
++    mpTracker->SetRecordTrackedPoints(bRecord);
++}
++
+ vector<MapPoint*> System::GetTrackedMapPoints()
+ {
+     unique_lock<mutex> lock(mMutexState);
+diff --git a/src/Tracking.cc b/src/Tracking.cc
+index 97e3683..aaab4a9 100644
+--- a/src/Tracking.cc
++++ b/src/Tracking.cc
+@@ -1792,6 +1792,33 @@ void Tracking::RecordActiveMapStatus()
+     // origin recorded here are still read together.
+     if(status.frameTracked)
+         status.frameTcw = mCurrentFrame.GetPose();
++    // The tracked map points' depths in this frame, also under the map's update lock, so local mapping
++    // can't move them between the frame's pose and here. Track has already cleared the outliers.
++    if(status.frameTracked && mbRecordTrackedPoints)
++    {
++        const Sophus::SE3f Tcw = status.frameTcw;
++        std::vector<Eigen::Vector3f> points;
++        const int n = std::min(mCurrentFrame.N, int(mCurrentFrame.mvKeysUn.size()));
++        for(int i=0; i<n; i++)
++        {
++            MapPoint* pMP = mCurrentFrame.mvpMapPoints[i];
++            if(!pMP || mCurrentFrame.mvbOutlier[i] || pMP->isBad())
++                continue;
++            const Eigen::Vector3f Xc = Tcw * pMP->GetWorldPos();
++            const cv::KeyPoint& kp = mCurrentFrame.mvKeysUn[i];
++            points.emplace_back(kp.pt.x, kp.pt.y, Xc.z());
++        }
++        const size_t cap = ActiveMapStatus::kMaxTrackedPoints;
++        if(points.size() > cap)
++        {
++            std::vector<Eigen::Vector3f> spread;
++            spread.reserve(cap);
++            for(size_t k=0; k<cap; k++)
++                spread.push_back(points[k * points.size() / cap]);
++            points.swap(spread);
++        }
++        status.trackedPoints.swap(points);
++    }
+     Map* pMap = mpAtlas->GetCurrentMap();
+     if(pMap)
+     {
+@@ -1816,6 +1843,11 @@ ActiveMapStatus Tracking::GetActiveMapStatus()
+     return mActiveMapStatus;
+ }
+ 
++void Tracking::SetRecordTrackedPoints(bool bRecord)
++{
++    mbRecordTrackedPoints = bRecord;
++}
++
+ void Tracking::ResetFrameIMU()
+ {
+     // TODO To implement...

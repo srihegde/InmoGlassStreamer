@@ -1,0 +1,46 @@
+%YAML:1.0
+# Made-up numbers in the layout of OpenLORIS-Scene's trans_matrix.yaml. Each matrix maps points of
+# child_frame into parent_frame.
+trans_matrix:
+   -
+      parent_frame: base_link
+      child_frame: d400_color_optical_frame
+      matrix: !!opencv-matrix
+         rows: 4
+         cols: 4
+         dt: d
+         data: [ 0., 0., 1., 0.25,
+             -1., 0., 0., -0.05,
+             0., -1., 0., 0.9, 0., 0., 0.,
+             1. ]
+   -
+      parent_frame: d400_color_optical_frame
+      child_frame: d400_depth_optical_frame
+      matrix: !!opencv-matrix
+         rows: 4
+         cols: 4
+         dt: d
+         data: [ 1., 0., 0., 0.015, 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0.,
+             1. ]
+   -
+      parent_frame: d400_color_optical_frame
+      child_frame: d400_accelerometer
+      matrix: !!opencv-matrix
+         rows: 4
+         cols: 4
+         dt: d
+         data: [ 0., -1., 0., 0.02,
+             1., 0., 0., 0.005,
+             0., 0., 1., 0.0125, 0., 0., 0.,
+             1. ]
+   -
+      parent_frame: d400_color_optical_frame
+      child_frame: d400_gyroscope
+      matrix: !!opencv-matrix
+         rows: 4
+         cols: 4
+         dt: d
+         data: [ 0., -1., 0., 0.02,
+             1., 0., 0., 0.005,
+             0., 0., 1., 0.0125, 0., 0., 0.,
+             1. ]

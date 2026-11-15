@@ -1,0 +1,27 @@
+diff --git a/src/Sim3Solver.cc b/src/Sim3Solver.cc
+index b8d3abf..d1deb44 100644
+--- a/src/Sim3Solver.cc
++++ b/src/Sim3Solver.cc
+@@ -362,9 +362,19 @@ void Sim3Solver::ComputeSim3(Eigen::Matrix3f &P1, Eigen::Matrix3f &P2)
+     Eigen::Vector3f vec = evec.block<3,1>(1,maxIndex); //extract imaginary part of the quaternion (sin*axis)
+ 
+     // Rotation angle. sin is the norm of the imaginary part, cos is the real part
+-    double ang=atan2(vec.norm(),evec(0,maxIndex));
+-
+-    vec = 2*ang*vec/vec.norm(); //Angle-axis representation. quaternion angle is the half
++    const float sinHalfAngle = vec.norm();
++    if(sinHalfAngle > 0.f && std::isfinite(sinHalfAngle) && std::isfinite(evec(0,maxIndex)))
++    {
++        double ang=atan2(sinHalfAngle,evec(0,maxIndex));
++        vec = 2*ang*vec/sinHalfAngle; //Angle-axis representation. quaternion angle is the half
++    }
++    else
++    {
++        // No rotation (the two sets differ by translation and scale only), or a degenerate sample that
++        // gave no eigenvector. Sophus aborts on a NaN rotation, so use the identity: the inlier check
++        // rejects the hypothesis if it is wrong.
++        vec.setZero();
++    }
+     mR12i = Sophus::SO3f::exp(vec).matrix();
+ 
+     // Step 5: Rotate set 2

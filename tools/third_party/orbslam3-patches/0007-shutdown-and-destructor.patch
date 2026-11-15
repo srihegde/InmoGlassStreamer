@@ -1,0 +1,180 @@
+diff --git a/include/LoopClosing.h b/include/LoopClosing.h
+index 1a29000..92516c5 100644
+--- a/include/LoopClosing.h
++++ b/include/LoopClosing.h
+@@ -79,6 +79,10 @@ public:
+ 
+     void RequestFinish();
+ 
++    // Stops a running global BA and waits for its thread. One that an earlier loop aborted and
++    // detached can't be waited for.
++    void StopGlobalBA();
++
+     bool isFinished();
+ 
+     Viewer* mpViewer;
+diff --git a/include/System.h b/include/System.h
+index f3b6c3a..08569af 100644
+--- a/include/System.h
++++ b/include/System.h
+@@ -101,6 +101,11 @@ public:
+     // bUseViewer is ignored: this build has no viewer (no Pangolin).
+     System(const string &strVocFile, const string &strSettingsFile, const eSensor sensor, const bool bUseViewer = true, const int initFr = 0, const string &strSequence = std::string());
+ 
++    // Shuts down if that hasn't been done, then frees the vocabulary, the atlas with the keyframes
++    // and map points in its maps, and the threads' objects, and resets the static ids, so another
++    // System can be created afterwards. Keyframes and map points culled earlier are not freed.
++    ~System();
++
+     // Proccess the given stereo frame. Images must be synchronized and rectified.
+     // Input images: RGB (CV_8UC3) or grayscale (CV_8U). RGB is converted to grayscale.
+     // Returns the camera pose (empty if tracking fails).
+@@ -132,7 +137,7 @@ public:
+     void ResetActiveMap();
+ 
+     // All threads will be requested to finish.
+-    // It waits until all threads have finished.
++    // It waits until all threads have finished (and joins them); calling it again does nothing.
+     // This function must be called before saving the trajectory.
+     void Shutdown();
+     bool isShutDown();
+diff --git a/src/LoopClosing.cc b/src/LoopClosing.cc
+index 319afb5..acb1baa 100644
+--- a/src/LoopClosing.cc
++++ b/src/LoopClosing.cc
+@@ -988,6 +988,7 @@ void LoopClosing::CorrectLoop()
+         {
+             mpThreadGBA->detach();
+             delete mpThreadGBA;
++            mpThreadGBA = NULL;
+         }
+         cout << "  Done!!" << endl;
+     }
+@@ -1239,6 +1240,7 @@ void LoopClosing::MergeLocal()
+         {
+             mpThreadGBA->detach();
+             delete mpThreadGBA;
++            mpThreadGBA = NULL;
+         }
+         bRelaunchBA = true;
+     }
+@@ -1812,6 +1814,7 @@ void LoopClosing::MergeLocal2()
+         {
+             mpThreadGBA->detach();
+             delete mpThreadGBA;
++            mpThreadGBA = NULL;
+         }
+         bRelaunchBA = true;
+     }
+@@ -2510,6 +2513,23 @@ void LoopClosing::RunGlobalBundleAdjustment(Map* pActiveMap, unsigned long nLoop
+     }
+ }
+ 
++void LoopClosing::StopGlobalBA()
++{
++    thread* pThread;
++    {
++        unique_lock<mutex> lock(mMutexGBA);
++        mbStopGBA = true;
++        pThread = mpThreadGBA;
++        mpThreadGBA = NULL;
++    }
++    if(pThread)
++    {
++        if(pThread->joinable())
++            pThread->join();
++        delete pThread;
++    }
++}
++
+ void LoopClosing::RequestFinish()
+ {
+     unique_lock<mutex> lock(mMutexFinish);
+diff --git a/src/System.cc b/src/System.cc
+index ff45ac9..82a5940 100644
+--- a/src/System.cc
++++ b/src/System.cc
+@@ -523,28 +523,21 @@ void System::Shutdown()
+ {
+     {
+         unique_lock<mutex> lock(mMutexReset);
++        if(mbShutDown)
++            return;
+         mbShutDown = true;
+     }
+ 
+     cout << "Shutdown" << endl;
+ 
+-    mpLocalMapper->RequestFinish();
++    // Wait until all threads have stopped. Loop closing goes first: it can wait for local mapping
++    // to stop, which a local mapper that has already finished never does. Then any global BA it
++    // started, which also waits for local mapping, and then local mapping.
+     mpLoopCloser->RequestFinish();
+-
+-    // Wait until all thread have effectively stopped
+-    /*while(!mpLocalMapper->isFinished() || !mpLoopCloser->isFinished() || mpLoopCloser->isRunningGBA())
+-    {
+-        if(!mpLocalMapper->isFinished())
+-            cout << "mpLocalMapper is not finished" << endl;*/
+-        /*if(!mpLoopCloser->isFinished())
+-            cout << "mpLoopCloser is not finished" << endl;
+-        if(mpLoopCloser->isRunningGBA()){
+-            cout << "mpLoopCloser is running GBA" << endl;
+-            cout << "break anyway..." << endl;
+-            break;
+-        }*/
+-        /*usleep(5000);
+-    }*/
++    mptLoopClosing->join();
++    mpLoopCloser->StopGlobalBA();
++    mpLocalMapper->RequestFinish();
++    mptLocalMapping->join();
+ 
+     if(!mStrSaveAtlasToFile.empty())
+     {
+@@ -563,6 +556,45 @@ void System::Shutdown()
+ 
+ }
+ 
++System::~System()
++{
++    Shutdown();
++
++    // No other thread runs now. Upstream frees no keyframe or map point; free the ones in a map.
++    set<KeyFrame*> spKFs;
++    set<MapPoint*> spMPs;
++    for(Map* pMap : mpAtlas->GetAllMaps())
++    {
++        const vector<KeyFrame*> vpKFs = pMap->GetAllKeyFrames();
++        spKFs.insert(vpKFs.begin(), vpKFs.end());
++        const vector<MapPoint*> vpMPs = pMap->GetAllMapPoints();
++        spMPs.insert(vpMPs.begin(), vpMPs.end());
++    }
++
++    delete mpLoopCloser;
++    delete mpLocalMapper;
++    delete mpTracker;
++    delete mpFrameDrawer;
++    for(KeyFrame* pKF : spKFs)
++        delete pKF;
++    for(MapPoint* pMP : spMPs)
++        delete pMP;
++    delete mpAtlas;
++    delete mpKeyFrameDatabase;
++    delete mpVocabulary;
++    delete settings_;
++    delete mptLoopClosing;
++    delete mptLocalMapping;
++
++    // The ids and the frame grid are static: the next System starts afresh, as in a new process.
++    Frame::nNextId = 0;
++    Frame::mbInitialComputations = true;
++    KeyFrame::nNextId = 0;
++    MapPoint::nNextId = 0;
++    Map::nNextId = 0;
++    GeometricCamera::nNextId = 0;
++}
++
+ bool System::isShutDown() {
+     unique_lock<mutex> lock(mMutexReset);
+     return mbShutDown;

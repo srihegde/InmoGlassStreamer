@@ -1,5 +1,7 @@
 package com.example.reconstruction.settings
 
+import com.example.reconstruction.calibration.CalibrationFixtures
+import com.example.streamcore.StreamSettings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -40,5 +42,49 @@ class SettingsTextTest {
             assertNotNull(SettingsText.DETAIL_CHOICES_CM.firstOrNull { it / 100f == preset.voxelSizeM })
             assertNotNull(SettingsText.DEPTH_RANGE_CHOICES_M.firstOrNull { it.toFloat() == preset.maxDepthM })
         }
+    }
+
+    @Test
+    fun streamChoicesAreTheGlobalConstraintsTable() {
+        assertEquals(listOf(320 to 240, 640 to 480, 1280 to 720), SettingsText.RESOLUTION_CHOICES)
+        assertEquals(listOf(15, 24, 30), SettingsText.FPS_CHOICES)
+        assertEquals(listOf(500_000, 1_000_000, 1_500_000, 2_000_000, 3_000_000), SettingsText.BITRATE_CHOICES_BPS)
+        assertEquals(listOf(500, 1000, 2000), SettingsText.KEYFRAME_CHOICES_MS)
+        // The defaults are among the choices, so the sheet can show them selected.
+        val d = StreamSettings()
+        assertNotNull(SettingsText.RESOLUTION_CHOICES.firstOrNull { it == d.width to d.height })
+        assertNotNull(SettingsText.FPS_CHOICES.firstOrNull { it == d.fps })
+        assertNotNull(SettingsText.BITRATE_CHOICES_BPS.firstOrNull { it == d.bitrateBps })
+        assertNotNull(SettingsText.KEYFRAME_CHOICES_MS.firstOrNull { it == d.keyframeIntervalMs })
+    }
+
+    @Test
+    fun bitrateInMbps() {
+        assertEquals(
+            listOf("0.5", "1", "1.5", "2", "3"),
+            SettingsText.BITRATE_CHOICES_BPS.map { SettingsText.megabitsPerSecond(it) },
+        )
+        assertEquals("2.25", SettingsText.megabitsPerSecond(2_250_000))
+    }
+
+    @Test
+    fun keyframeIntervalInSeconds() {
+        assertEquals(listOf("0.5", "1", "2"), SettingsText.KEYFRAME_CHOICES_MS.map { SettingsText.seconds(it) })
+        assertEquals("1.5", SettingsText.seconds(1500))
+    }
+
+    @Test
+    fun calibratedResolutionsAreThoseOfTheDeviceSmallestFirst() {
+        val c = CalibrationFixtures.calibration()
+        val all = listOf(
+            c.copy(width = 1280, height = 720),
+            c.copy(deviceId = "glasses-2", width = 320, height = 240),
+            c,
+            c.copy(width = 320, height = 240),
+        )
+        assertEquals(listOf(320 to 240, 640 to 480, 1280 to 720), SettingsText.calibratedResolutions(all, "glasses-1"))
+        assertEquals(listOf(320 to 240), SettingsText.calibratedResolutions(all, "glasses-2"))
+        assertEquals(emptyList<Pair<Int, Int>>(), SettingsText.calibratedResolutions(all, "glasses-3"))
+        assertEquals(emptyList<Pair<Int, Int>>(), SettingsText.calibratedResolutions(emptyList(), "glasses-1"))
     }
 }

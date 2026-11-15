@@ -24,6 +24,13 @@ class FrameQueuePolicy(
     private var queuedFrames = 0
     private var awaitingKeyframe = false
     private var closed = false
+    private var droppedFrames = 0L
+
+    /** Frames waiting to be sent. */
+    val queuedFrameCount: Int get() = lock.withLock { queuedFrames }
+
+    /** Frames dropped so far under the rules above. [close] discarding the queue doesn't count. */
+    val droppedFrameCount: Long get() = lock.withLock { droppedFrames }
 
     fun offer(message: StreamMessage) {
         val shouldRequestKeyframe = lock.withLock {
@@ -63,13 +70,18 @@ class FrameQueuePolicy(
     /** Queues [frame] under the drop rules. Returns true when a keyframe should be requested. */
     private fun enqueueFrame(frame: StreamMessage.Frame): Boolean {
         if (awaitingKeyframe) {
-            if (!frame.isKeyframe) return false
+            if (!frame.isKeyframe) {
+                droppedFrames++
+                return false
+            }
             awaitingKeyframe = false
         }
         if (queuedFrames >= capacity) {
             queue.removeAll { it is StreamMessage.Frame }
+            droppedFrames += queuedFrames
             queuedFrames = 0
             if (!frame.isKeyframe) {
+                droppedFrames++
                 awaitingKeyframe = true
                 return true
             }

@@ -19,3 +19,9 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+Exception: phone-reconstruction/ (which links ORB-SLAM3) and tools/third_party/orbslam3-patches/ (changes
+to ORB-SLAM3) are licensed under the GPL-3.0, not the MIT licence above. See phone-reconstruction/LICENSE,
+phone-reconstruction/NOTICE.md and tools/third_party/README.md.

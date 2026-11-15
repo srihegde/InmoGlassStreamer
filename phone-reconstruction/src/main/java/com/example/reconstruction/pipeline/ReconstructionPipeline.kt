@@ -8,14 +8,31 @@ import com.example.reconstruction.depth.Framing
 import com.example.reconstruction.fusion.BlockPoints
 import com.example.reconstruction.fusion.Fusion
 import com.example.reconstruction.geometry.Pose
+import com.example.reconstruction.tracking.FrameTrack
 import com.example.streamcore.I420Frame
 import com.example.streamcore.StreamMessage
 import java.io.Closeable
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
-/** A frame chosen for fusion, and where the camera was at its [timestampUs]. */
-class Keyframe(val frame: I420Frame, val timestampUs: Long, val pose: Pose)
+/**
+ * A frame chosen for fusion, and where the camera was at its [timestampUs]. With camera-only tracking,
+ * [track] is the frame as the tracker left it (its map, map-unit pose and tracked points), from which a
+ * [FusionHold] measures the map's scale and takes the pose it is fused at.
+ */
+class Keyframe(val frame: I420Frame, val timestampUs: Long, val pose: Pose, val track: FrameTrack? = null)
+
+/** The points in a keyframe's way through the pipeline that [ReconstructionPipeline.onStage] reports. */
+enum class KeyframeStage {
+    /** Its metric depth is ready. */
+    DEPTH_DONE,
+
+    /** The alignment, if any, has rescaled its depth. */
+    ALIGNED,
+
+    /** It is fused into the volume, before its points are read out. */
+    FUSED,
+}
 
 /** How long each stage took for one keyframe, in milliseconds. */
 data class StageTimings(val depthMs: Long, val alignMs: Long, val fuseMs: Long, val extractMs: Long)
@@ -58,8 +75,35 @@ interface DepthStage {
 }
 
 /**
+ * Between depth estimation and fusion: decides when keyframes are fused, and at which pose (camera-only
+ * tracking takes its metric scale from the depth, see DepthScaleHold).
+ */
+interface FusionHold {
+    /** A keyframe with its depth, ready to fuse: [metricDepth] is unscaled, [depthMs] its depth's time. */
+    class Ready(val keyframe: Keyframe, val input: DepthInput, val metricDepth: FloatArray, val depthMs: Long)
+
+    /** What to do after a keyframe's depth: fuse [fuse] now, in order (none while holding), and [dropped] held ones won't be. */
+    class Release(val fuse: List<Ready>, val dropped: Int = 0)
+
+    /** Called on the worker with each keyframe's depth, before anything else is done with it. */
+    fun afterDepth(ready: Ready): Release
+
+    /** How many keyframes it holds now; read from any thread. */
+    val held: Int get() = 0
+
+    /**
+     * The capture has ended: the keyframes still held will never be fused. Forgets them and returns how
+     * many there were. Called once the worker is idle and takes no more keyframes.
+     */
+    fun dropHeld(): Int = 0
+}
+
+/**
  * Turns keyframes into fused geometry on one worker thread of its own: depth, metric scale, the
- * optional [alignment], masking, filtering, fusion and point extraction, one keyframe at a time.
+ * optional [hold], the optional [alignment], masking, filtering, fusion and point extraction, one keyframe
+ * at a time. Keyframes the [hold] keeps back are fused later, when it releases them; those it drops, or
+ * still keeps when the capture ends ([dropHeld]), count in [skippedCount]. A keyframe of a released batch
+ * that fails is reported alone (and counted as skipped), and the rest of the batch goes on.
  * Callers never wait for it: [submit] returns at once. While the worker is busy, a newer keyframe
  * replaces one that is still waiting (counted in [skippedCount]), unless [queueAll] is set, when
  * every keyframe waits its turn, in order.
@@ -76,6 +120,7 @@ class ReconstructionPipeline(
     private val queueAll: Boolean,
     private val listener: PipelineListener,
     private val alignment: DepthStage? = null,
+    private val hold: FusionHold? = null,
 ) : Closeable {
 
     /** Called on the worker when it starts on a keyframe, before any of its stages. */
@@ -88,6 +133,9 @@ class ReconstructionPipeline(
      */
     @Volatile var depthTap: ((keyframe: Keyframe, input: DepthInput, metricDepth: FloatArray, scaleApplied: Double) -> Unit)? = null
 
+    /** Called on the worker as a keyframe reaches each [KeyframeStage], for the run logs. It must be quick. */
+    @Volatile var onStage: ((keyframe: Keyframe, stage: KeyframeStage) -> Unit)? = null
+
     private val lock = ReentrantLock()
     private val changed = lock.newCondition()
 
@@ -99,12 +147,33 @@ class ReconstructionPipeline(
     private var fused = 0
     private var skipped = 0
 
+    // The keyframes the worker has in hand, neither fused nor skipped yet (the one taken, then the batch the
+    // hold released), and what the hold keeps, as of its last decision: together with waiting, every keyframe
+    // submitted and not yet fused or skipped, each counted once, since they change under the lock together.
+    private var inFlight = 0
+    private var held = 0
+
     private var budgetReported = false // worker thread only
+
+    /** Worker thread only: the listener ran out of memory, so the rest of the batch being fused is skipped. */
+    private var listenerOutOfMemory = false
 
     val fusedCount: Int get() = lock.withLock { fused }
 
-    /** Keyframes that were submitted but never fused: replaced while waiting, or dropped by [finishCurrent]. */
+    /**
+     * Keyframes that were submitted but never fused: replaced while waiting, dropped by [finishCurrent],
+     * dropped by the [hold] (also those it still kept at [dropHeld]), failed (reported to the listener; out
+     * of memory too), or left of a released batch when the pipeline closed or ran out of memory. Keyframes
+     * still waiting, in progress or held count in neither (see [pendingCount]).
+     */
     val skippedCount: Int get() = lock.withLock { skipped }
+
+    /**
+     * Keyframes submitted and not yet fused or skipped: waiting, in progress (also the rest of a released
+     * batch), or held by the [hold]. Exact at any moment: `fusedCount + skippedCount + pendingCount` is every
+     * keyframe submitted and taken.
+     */
+    val pendingCount: Int get() = lock.withLock { waiting.size + inFlight + held }
 
     // Last, so everything the worker uses is initialised before it starts.
     private val worker = Thread(::work, "reconstruction").apply { start() }
@@ -154,6 +223,17 @@ class ReconstructionPipeline(
         }
     }
 
+    /**
+     * Once [drain] or [finishCurrent] has returned after [stopIntake]: the keyframes the [hold] still keeps
+     * (camera-only: the map's scale never settled) won't be fused, and count in [skippedCount]. Does nothing
+     * while a keyframe is in progress.
+     */
+    fun dropHeld() = lock.withLock {
+        if (busy || !(intakeStopped || closed)) return@withLock
+        skipped += hold?.dropHeld() ?: 0
+        held = 0
+    }
+
     /** Drops the waiting keyframes, lets the one in progress finish, and stops the worker. */
     override fun close() {
         lock.withLock {
@@ -183,6 +263,7 @@ class ReconstructionPipeline(
                 }
                 if (closed) return
                 busy = true
+                inFlight = 1
                 waiting.removeFirst()
             }
             try {
@@ -193,13 +274,22 @@ class ReconstructionPipeline(
                 // thread would end the app and lose the model: stop growing, as at the memory budget,
                 // and stay alive so Stop can still finish and save.
                 Log.e(TAG, "Out of memory on the keyframe at ${keyframe.timestampUs} us; the model stops growing", e)
+                lock.withLock {
+                    skipped++
+                    inFlight = 0
+                }
                 stopGrowing()
                 reportBudget()
             } catch (e: Exception) {
+                lock.withLock {
+                    skipped++
+                    inFlight = 0
+                }
                 listener.onError(e)
             } finally {
                 lock.withLock {
                     busy = false
+                    inFlight = 0
                     changed.signalAll()
                 }
             }
@@ -214,7 +304,69 @@ class ReconstructionPipeline(
         val modelEnd = System.nanoTime()
         val metric = DepthPreprocessor.toMetric(canonical, input.intrinsics)
         val depthDone = System.nanoTime()
+        onStage?.invoke(keyframe, KeyframeStage.DEPTH_DONE)
+        val depthMs = millis(start, depthDone)
+        Log.d(TAG, "Keyframe at ${keyframe.timestampUs} us: depth ${depthMs} ms (model ${millis(modelStart, modelEnd)})")
 
+        val ready = FusionHold.Ready(keyframe, input, metric, depthMs)
+        val release = hold?.afterDepth(ready) ?: FusionHold.Release(listOf(ready))
+        val batch = release.fuse
+        listenerOutOfMemory = false
+        lock.withLock {
+            skipped += release.dropped
+            held = hold?.held ?: 0
+            inFlight = batch.size
+        }
+        if (batch.size <= 1) {
+            // One keyframe: a failure is the keyframe's, reported (and counted) by the worker loop.
+            batch.firstOrNull()?.let {
+                if (lock.withLock { closed }) {
+                    lock.withLock {
+                        skipped++
+                        inFlight = 0
+                    }
+                } else {
+                    fuse(it)
+                }
+            }
+            return
+        }
+        // The kept keyframes released at once: each one's failure is its own, and the rest still go in.
+        for ((i, r) in batch.withIndex()) {
+            // Closed, or out of memory: the rest would only fail too.
+            if (lock.withLock { closed } || listenerOutOfMemory) {
+                lock.withLock {
+                    skipped += batch.size - i
+                    inFlight = 0
+                }
+                break
+            }
+            try {
+                fuse(r)
+            } catch (e: OutOfMemoryError) {
+                lock.withLock {
+                    // The worker loop counts this one.
+                    skipped += batch.size - i - 1
+                    inFlight = 1
+                }
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Released keyframe at ${r.keyframe.timestampUs} us failed; going on with the rest", e)
+                lock.withLock {
+                    skipped++
+                    inFlight--
+                }
+                listener.onError(e)
+            }
+        }
+    }
+
+    /** Worker thread: alignment, masking, filtering, fusion and extraction of a keyframe whose depth is ready. */
+    private fun fuse(ready: FusionHold.Ready) {
+        val keyframe = ready.keyframe
+        val input = ready.input
+        val metric = ready.metricDepth
+        val depthDone = System.nanoTime()
         val (scaleApplied, perKeyframeScale) = alignment?.beforeFusion(keyframe, input, metric) ?: (1.0 to null)
         depthTap?.invoke(keyframe, input, metric, scaleApplied)
         if (scaleApplied != 1.0) {
@@ -222,33 +374,47 @@ class ReconstructionPipeline(
             for (i in metric.indices) metric[i] *= scale
         }
         val alignDone = System.nanoTime()
+        onStage?.invoke(keyframe, KeyframeStage.ALIGNED)
 
         DepthPreprocessor.maskOutsideValid(metric, input.framing)
         fusion.filterDepth(metric, input.intrinsics.width, input.intrinsics.height)
         val outcome = fusion.integrate(metric, input.rgb, input.intrinsics, keyframe.pose)
         val fuseDone = System.nanoTime()
+        onStage?.invoke(keyframe, KeyframeStage.FUSED)
 
         val changedBlocks = fusion.takeChangedBlocks().map(fusion::extractBlock)
         val extractDone = System.nanoTime()
 
         val timings = StageTimings(
-            depthMs = millis(start, depthDone),
+            depthMs = ready.depthMs,
             alignMs = millis(depthDone, alignDone),
             fuseMs = millis(alignDone, fuseDone),
             extractMs = millis(fuseDone, extractDone),
         )
         val (fusedSoFar, skippedSoFar) = lock.withLock {
             fused++
+            inFlight--
             fused to skipped
         }
         Log.i(
             TAG,
-            "Keyframe $fusedSoFar at ${keyframe.timestampUs} us: depth ${timings.depthMs} ms " +
-                "(model ${millis(modelStart, modelEnd)}), align ${timings.alignMs}, fuse ${timings.fuseMs}, " +
+            "Keyframe $fusedSoFar at ${keyframe.timestampUs} us: depth ${timings.depthMs} ms, " +
+                "align ${timings.alignMs}, fuse ${timings.fuseMs}, " +
                 "extract ${timings.extractMs} ms; scale $scaleApplied; ${outcome.blocksUpdated} blocks updated, " +
                 "${changedBlocks.size} changed; $skippedSoFar skipped so far",
         )
-        listener.onKeyframeFused(FusedKeyframe(keyframe, changedBlocks, scaleApplied, perKeyframeScale, timings))
+        // The keyframe is fused and counted: what goes wrong from here is the listener's, not a failed keyframe.
+        try {
+            listener.onKeyframeFused(FusedKeyframe(keyframe, changedBlocks, scaleApplied, perKeyframeScale, timings))
+        } catch (e: OutOfMemoryError) {
+            Log.e(TAG, "Out of memory after fusing the keyframe at ${keyframe.timestampUs} us; the model stops growing", e)
+            listenerOutOfMemory = true
+            stopGrowing()
+            reportBudget()
+            return
+        } catch (e: Exception) {
+            listener.onError(e)
+        }
         if (outcome.budgetReached) reportBudget()
     }
 

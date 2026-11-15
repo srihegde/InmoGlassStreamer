@@ -25,10 +25,10 @@ import org.junit.Test
 class TcpStreamInputTest {
     private class RecordingListener : InputListener {
         val events = CopyOnWriteArrayList<String>()
-        override fun onConnected() {
+        override fun onConnected(connection: String) {
             events += "connected"
         }
-        override fun onDisconnected() {
+        override fun onDisconnected(reason: String) {
             events += "disconnected"
         }
         override fun onInfo(info: InputInfo) {
@@ -194,9 +194,9 @@ class TcpStreamInputTest {
     fun aListenerThatFailsOnConnectClosesOnlyThatConnection() {
         val failOnce = AtomicInteger(1)
         val throwing = object : InputListener by listener {
-            override fun onConnected() {
+            override fun onConnected(connection: String) {
                 if (failOnce.getAndDecrement() > 0) throw IllegalStateException("simulated listener failure")
-                listener.onConnected()
+                listener.onConnected(connection)
             }
         }
         val failing = otherInput(throwing) { l -> StreamSession(l, { _, _, _ -> NoFrames }, { 0L }) }

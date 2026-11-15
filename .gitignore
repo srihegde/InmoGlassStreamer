@@ -21,3 +21,8 @@ build/host-cpp/
 .superpowers/
 __pycache__/
 tools/emulator/svehide/*.so
+# ORB-SLAM3: fetched and patched sources, and the vocabulary (tools/third_party/fetch_orbslam3.sh)
+phone-reconstruction/src/main/cpp/slam/third_party/
+phone-reconstruction/src/main/assets/ORBvoc.bin*
+# EuRoC MAV data (the sequences live in ~/datasets/euroc; tests copy segments here)
+phone-reconstruction/src/androidTest/assets/euroc/

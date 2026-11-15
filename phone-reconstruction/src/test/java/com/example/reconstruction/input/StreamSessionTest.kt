@@ -23,8 +23,8 @@ class StreamSessionTest {
 
     private class Listener : InputListener {
         val infos = mutableListOf<InputInfo>()
-        override fun onConnected() = Unit
-        override fun onDisconnected() = Unit
+        override fun onConnected(connection: String) = Unit
+        override fun onDisconnected(reason: String) = Unit
         override fun onInfo(info: InputInfo) {
             infos += info
         }

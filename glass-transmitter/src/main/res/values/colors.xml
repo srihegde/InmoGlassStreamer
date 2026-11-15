@@ -2,4 +2,7 @@
 <resources>
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
+    <!-- The dots in front of the capture status. -->
+    <color name="recording">#FFFF3B30</color>
+    <color name="paused">#FFFFB300</color>
 </resources>

@@ -69,6 +69,71 @@ sealed class StreamMessage {
         val description: String,
     ) : StreamMessage()
 
+    /** What the glasses are, as UTF-8 JSON (at most [MAX_JSON_BYTES] bytes). The reader doesn't parse it. */
+    data class DeviceInfo(val json: String) : StreamMessage()
+
+    /** Between 1 and [MAX_IMU_SAMPLES] motion-sensor readings, oldest first. */
+    class ImuBatch(val samples: List<ImuSample>) : StreamMessage() {
+        override fun equals(other: Any?) = other is ImuBatch && samples == other.samples
+        override fun hashCode() = samples.hashCode()
+        override fun toString() = "ImuBatch(${samples.size} samples)"
+    }
+
+    /**
+     * When one frame passed each stage on the glasses, all in nanoseconds on the glasses'
+     * elapsed-realtime clock except [ptsUs]. [sizeBytes] is the encoded frame's size. The glasses
+     * send queued messages in batches: [writeStartNs] is when this frame's bytes began to be
+     * written, and [writeEndNs] is when the flush of its batch returned.
+     */
+    data class FrameTiming(
+        val ptsUs: Long,
+        val sensorNs: Long,
+        val arrivalNs: Long,
+        val encodeInNs: Long,
+        val encodeOutNs: Long,
+        val enqueueNs: Long,
+        val writeStartNs: Long,
+        val writeEndNs: Long,
+        val sizeBytes: Int,
+        val keyframe: Boolean,
+    ) : StreamMessage()
+
+    /** The glasses' own load figures, as UTF-8 JSON (at most [MAX_JSON_BYTES] bytes). */
+    data class GlassesStats(val json: String) : StreamMessage()
+
+    /** The glasses' answer to a [ClockPing], with when it arrived and when the answer left. */
+    data class ClockPong(
+        val pingId: Int,
+        val phoneSendNs: Long,
+        val glassesRecvNs: Long,
+        val glassesSendNs: Long,
+    ) : StreamMessage()
+
+    /** What the glasses are doing for capture run [runId], with a human-readable [message]. */
+    data class CaptureStatus(
+        val state: CaptureState,
+        val runId: String,
+        val message: String,
+    ) : StreamMessage()
+
+    /** The glasses' camera calibration, as UTF-8 JSON (at most [MAX_CALIBRATION_JSON_BYTES] bytes). Replays only. */
+    data class CalibrationInfo(val json: String) : StreamMessage()
+
+    /** Phone to glasses: start capture run [runId] with [settings]. */
+    data class StartCapture(val runId: String, val settings: StreamSettings) : StreamMessage()
+
+    /** Phone to glasses: pause capture run [runId]. */
+    data class PauseCapture(val runId: String) : StreamMessage()
+
+    /** Phone to glasses: resume capture run [runId]. */
+    data class ResumeCapture(val runId: String) : StreamMessage()
+
+    /** Phone to glasses: stop capture run [runId]. */
+    data class StopCapture(val runId: String) : StreamMessage()
+
+    /** Phone to glasses: answer with a [ClockPong] carrying the same [pingId] and [phoneSendNs]. */
+    data class ClockPing(val pingId: Int, val phoneSendNs: Long) : StreamMessage()
+
     internal companion object {
         const val TYPE_CONFIG = 1
         const val TYPE_CODEC_CONFIG = 2
@@ -76,6 +141,18 @@ sealed class StreamMessage {
         const val TYPE_CAMERA_INTRINSICS = 4
         const val TYPE_CAMERA_POSE = 5
         const val TYPE_SESSION_INFO = 6
+        const val TYPE_DEVICE_INFO = 7
+        const val TYPE_IMU_BATCH = 8
+        const val TYPE_FRAME_TIMING = 9
+        const val TYPE_GLASSES_STATS = 10
+        const val TYPE_CLOCK_PONG = 11
+        const val TYPE_CAPTURE_STATUS = 12
+        const val TYPE_CALIBRATION_INFO = 13
+        const val TYPE_START_CAPTURE = 20
+        const val TYPE_PAUSE_CAPTURE = 21
+        const val TYPE_RESUME_CAPTURE = 22
+        const val TYPE_STOP_CAPTURE = 23
+        const val TYPE_CLOCK_PING = 24
 
         /** Protocol version (1 byte), then width, height and rotation (4 bytes each). */
         const val CONFIG_PAYLOAD_BYTES = 13
@@ -100,6 +177,41 @@ sealed class StreamMessage {
         /** Longest description, in UTF-8 bytes. */
         const val MAX_DESCRIPTION_BYTES = 256
 
+        /** Longest [DeviceInfo] or [GlassesStats] JSON, in UTF-8 bytes. */
+        const val MAX_JSON_BYTES = 4096
+
+        /** Longest [CalibrationInfo] JSON, in UTF-8 bytes. */
+        const val MAX_CALIBRATION_JSON_BYTES = 16384
+
+        /** The sample count (2 bytes) ahead of an [ImuBatch]'s samples. */
+        const val IMU_BATCH_HEADER_BYTES = 2
+
+        /** Kind (1 byte), timestamp (8 bytes), then x, y and z (4 bytes each). */
+        const val IMU_SAMPLE_BYTES = 21
+
+        const val MAX_IMU_SAMPLES = StreamProtocol.MAX_IMU_SAMPLES
+
+        /** Eight 8-byte timestamps, the size (4 bytes), then the flags (1 byte). */
+        const val FRAME_TIMING_PAYLOAD_BYTES = 69
+
+        /** Ping id (4 bytes), then three 8-byte timestamps. */
+        const val CLOCK_PONG_PAYLOAD_BYTES = 28
+
+        /** Ping id (4 bytes), then the 8-byte phone timestamp. */
+        const val CLOCK_PING_PAYLOAD_BYTES = 12
+
+        /** Longest run id, in UTF-8 bytes. */
+        const val MAX_RUN_ID_BYTES = 64
+
+        /** Longest [CaptureStatus] message, in UTF-8 bytes. */
+        const val MAX_STATUS_MESSAGE_BYTES = StreamProtocol.MAX_STATUS_MESSAGE_BYTES
+
+        /** Width and height (2 bytes each), fps (1), bitrate and keyframe interval (4 each), IMU rate (2). */
+        const val START_SETTINGS_BYTES = 15
+
+        const val MAX_U8 = 0xFF
+        const val MAX_U16 = 0xFFFF
+
         /** How far from 1 the length of a quaternion or an up vector may be. */
         const val NORM_TOLERANCE = 0.01
 
@@ -119,5 +231,52 @@ enum class Tracking(val wire: Int) {
     companion object {
         /** The state with this wire value, or null if there is none. */
         fun fromWire(wire: Int): Tracking? = values().firstOrNull { it.wire == wire }
+    }
+}
+
+/** Which motion sensor an [ImuSample] came from; [wire] is its byte on the wire. */
+enum class ImuKind(val wire: Int) {
+    ACCEL(1),
+    GYRO(2);
+
+    companion object {
+        /** The kind with this wire value, or null if there is none. */
+        fun fromWire(wire: Int): ImuKind? = values().firstOrNull { it.wire == wire }
+    }
+}
+
+/** One motion-sensor reading: [timestampNs] on the glasses' elapsed-realtime clock, then x, y and z. */
+class ImuSample(val kind: ImuKind, val timestampNs: Long, val x: Float, val y: Float, val z: Float) {
+    override fun equals(other: Any?) =
+        other is ImuSample &&
+            kind == other.kind &&
+            timestampNs == other.timestampNs &&
+            x.toBits() == other.x.toBits() &&
+            y.toBits() == other.y.toBits() &&
+            z.toBits() == other.z.toBits()
+
+    override fun hashCode(): Int {
+        var result = kind.hashCode()
+        result = 31 * result + timestampNs.hashCode()
+        result = 31 * result + x.toBits()
+        result = 31 * result + y.toBits()
+        result = 31 * result + z.toBits()
+        return result
+    }
+
+    override fun toString() = "ImuSample($kind, t=$timestampNs, x=$x, y=$y, z=$z)"
+}
+
+/** What the glasses are doing about capture; [wire] is its byte on the wire. */
+enum class CaptureState(val wire: Int) {
+    IDLE(0),
+    STARTING(1),
+    CAPTURING(2),
+    PAUSED(3),
+    ERROR(4);
+
+    companion object {
+        /** The state with this wire value, or null if there is none. */
+        fun fromWire(wire: Int): CaptureState? = values().firstOrNull { it.wire == wire }
     }
 }

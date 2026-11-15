@@ -7,6 +7,9 @@ import com.example.reconstruction.fusion.FusionSettings
 import com.example.reconstruction.geometry.Vec3
 import com.example.reconstruction.input.InputInfo
 import com.example.reconstruction.input.InputStatus
+import com.example.reconstruction.logging.CaptureLogging
+import com.example.reconstruction.logging.LogKind
+import com.example.reconstruction.logging.RunFiles
 import com.example.reconstruction.pipeline.DepthStage
 import com.example.reconstruction.pipeline.FakeDepthModel
 import com.example.reconstruction.pipeline.FakeFusion
@@ -17,6 +20,7 @@ import com.example.reconstruction.settings.ReconSettings
 import com.example.reconstruction.video.DecodedFrame
 import com.example.reconstruction.video.FrameSink
 import com.example.reconstruction.viewer.SceneSnapshot
+import com.example.streamcore.CaptureState
 import com.example.streamcore.Distortion
 import com.example.streamcore.I420Frame
 import com.example.streamcore.StreamMessage
@@ -39,9 +43,11 @@ import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.time.LocalDateTime
+import java.time.ZoneOffset
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
@@ -99,6 +105,7 @@ class CaptureCoordinatorTest {
         memoryBudgetBytes: Long = ReconSettings.MEMORY_BUDGET_BYTES,
         saverFactory: (File) -> ModelSaver = ::ModelSaver,
         pointBudget: Int = Int.MAX_VALUE,
+        logging: CaptureLogging = CaptureLogging({ null }, System::nanoTime, { startedAt.atOffset(ZoneOffset.UTC) }, "test-1.0"),
         depthModel: () -> DepthModel?,
     ) = CaptureCoordinator(
         clock, controller, listener, direct, depthModel, { settings }, autostart,
@@ -111,6 +118,7 @@ class CaptureCoordinatorTest {
         memoryBudgetBytes = memoryBudgetBytes,
         saverFactory = saverFactory,
         pointBudget = pointBudget,
+        logging = logging,
     ).also { coordinators += it }
 
     private val controller: SessionController =
@@ -817,5 +825,245 @@ class CaptureCoordinatorTest {
         controller.stop()
         awaitSaved()
         assertEquals(setOf("room-2026-10-23-1432.ply", "room-2026-10-23-1432.json"), models.list()!!.toSet())
+    }
+
+    // Run logs
+
+    /** The app's external files, where run folders go. */
+    private val files by lazy { File(folder.root, "files") }
+
+    private val runsDir: File get() = File(files, RunFiles.RUNS_DIR)
+
+    private val sent: MutableList<StreamMessage> = Collections.synchronizedList(mutableListOf())
+
+    private fun loggerThreads() = Thread.getAllStackTraces().keys.filter { it.isAlive && it.name in setOf("run-logger", "run-utilization") }
+
+    /** A controller and coordinator pair with Logging [on] in the settings, whose run logs go to [files]. */
+    private fun withLogging(on: Boolean, freeBytes: (File) -> Long = { 10L shl 30 }): Triple<SessionController, CaptureCoordinator, CaptureLogging> {
+        lateinit var target: CaptureCoordinator
+        val c = SessionController({ nowMs }, autostart = false, logging = { on }) { target.onPhaseChanged(it) }
+        val logging = CaptureLogging({ files }, System::nanoTime, { startedAt.atOffset(ZoneOffset.UTC) }, "test-1.0", freeBytes = freeBytes)
+        target = newCoordinator(c, autostart = false, settings = ReconSettings(logging = on), logging = logging) { depth }
+        return Triple(c, target, logging)
+    }
+
+    /** Connects glasses that send motion data, for which the phone has no calibration. */
+    private fun connectGlasses(c: SessionController, target: CaptureCoordinator): com.example.reconstruction.input.StreamSession {
+        target.onConnected()
+        target.onDownlinkOpened { sent += it; true }
+        val session = target.newSession { _, _, _ -> NoDecoder }
+        session.handle(StreamMessage.DeviceInfo("""{"model":"Inmo Air2","deviceId":"glasses-1","imu":true}"""))
+        target.tick()
+        assertEquals(InputStatus.NEEDS_CALIBRATION, c.state.input)
+        return session
+    }
+
+    @Test
+    fun loggingOffCreatesNoRunFolder() {
+        val (c, target, logging) = withLogging(on = false)
+        target.onConnected()
+        target.onRawMessage(config, 1)
+        target.onInfo(InputInfo(config, intrinsics, null))
+        c.inputChanged(InputStatus.READY)
+        assertTrue(c.start())
+        assertFalse(logging.active)
+        assertTrue(loggerThreads().isEmpty())
+        poseAndFrame(target, 0f)
+        target.pipeline!!.drain()
+        c.stop()
+        awaitSaveState { it is CaptureCoordinator.SaveState.Saved }
+        target.close()
+
+        assertFalse(files.exists())
+        assertTrue(loggerThreads().isEmpty())
+    }
+
+    @Test
+    fun recordOnlyStartsGlassesButNoPipeline() {
+        val (c, target, logging) = withLogging(on = true)
+        val session = connectGlasses(c, target)
+        assertFalse("no calibration: Start can't", c.state.canStart)
+        assertTrue(c.canRecordOnly)
+
+        assertTrue(c.startRecordOnly())
+        val start = sent.filterIsInstance<StreamMessage.StartCapture>().single()
+        assertEquals("the configured stream settings", ReconSettings().stream, start.settings)
+        assertEquals(start.runId, target.glasses.activeRunId)
+        assertEquals(start.runId, logging.lastRunName)
+        assertNull("no pipeline", target.pipeline)
+        assertNull("no tracker", target.tracking)
+        assertTrue("no fusion", fusions.isEmpty())
+
+        // The glasses' stream is logged, and nothing is made of it.
+        session.handle(config)
+        session.handle(StreamMessage.CodecConfig(byteArrayOf(0, 0, 0, 1, 0x67)))
+        session.handle(StreamMessage.Frame(true, 1_000, ByteArray(10)))
+        target.onFrame(DecodedFrame(frameImage, 1_000))
+        assertNull(target.pipeline)
+
+        c.stop()
+        assertEquals(Phase.DONE, c.state.phase)
+        assertTrue(c.state.recordOnly)
+        assertEquals(StreamMessage.StopCapture(start.runId), sent.last { it !is StreamMessage.ClockPing })
+        assertEquals("no model to save", CaptureCoordinator.SaveState.None, listener.saveStates.lastOrNull() ?: CaptureCoordinator.SaveState.None)
+        target.close()
+
+        val dir = File(runsDir, start.runId)
+        val json = JSONObject(File(dir, RunFiles.RUN_JSON).readText())
+        assertEquals(start.runId, json.getString("runId"))
+        assertTrue(json.getBoolean("recordOnly"))
+        assertEquals("glasses-1", json.getJSONObject("deviceInfo").getString("deviceId"))
+        for (kind in LogKind.values()) assertEquals(kind.header, File(dir, kind.file).readLines().first())
+        // DeviceInfo came before Start; the rest after.
+        assertEquals(listOf("7", "1", "2", "3"), File(dir, RunFiles.STREAM_INDEX).readLines().drop(1).map { it.split(",")[1] })
+        assertEquals(listOf("received", "decoded"), File(dir, LogKind.PHONE_TIMING.file).readLines().drop(1).map { it.split(",")[1] })
+    }
+
+    @Test
+    fun recordOnlyUnavailableWhenLoggingOff() {
+        val (c, target, _) = withLogging(on = false)
+        connectGlasses(c, target)
+
+        assertFalse(c.canRecordOnly)
+        assertFalse(c.startRecordOnly())
+        assertEquals(Phase.READY, c.state.phase)
+        assertTrue(sent.none { it is StreamMessage.StartCapture })
+        target.close()
+        assertFalse(files.exists())
+    }
+
+    @Test
+    fun lowStorageStopsTheLogAndTheCaptureCarriesOn() {
+        val (c, target, logging) = withLogging(on = true, freeBytes = { 1L shl 20 })
+        target.onConnected()
+        val session = target.newSession { _, _, _ -> NoDecoder }
+        session.handle(config)
+        session.handle(intrinsics)
+        session.handle(pose(5f))
+        target.tick()
+        assertTrue(c.start())
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (!logging.stoppedForStorage) {
+            assertTrue("logging stopped", System.nanoTime() < deadline)
+            Thread.sleep(2)
+        }
+        target.tick()
+        assertTrue("the banner says so", c.state.loggingStopped)
+
+        poseAndFrame(target, 0f)
+        target.pipeline!!.drain()
+        assertEquals(Phase.CAPTURING, c.state.phase)
+        assertEquals("the model still grows", listOf(0L), fusedXsCm())
+        c.stop()
+        awaitSaveState { it is CaptureCoordinator.SaveState.Saved }
+        target.close()
+        val json = JSONObject(File(File(runsDir, logging.lastRunName!!), RunFiles.RUN_JSON).readText())
+        assertTrue(json.getBoolean("stoppedForStorage"))
+    }
+
+    @Test
+    fun theLogEndsOnceTheLastKeyframeIsFused() {
+        val (c, target, logging) = withLogging(on = true)
+        target.onConnected()
+        val session = target.newSession { _, _, _ -> NoDecoder }
+        session.handle(config)
+        session.handle(intrinsics)
+        session.handle(pose(5f))
+        target.tick()
+        assertTrue(c.start())
+        val gate = CountDownLatch(1).also { depth.gate = it }
+        poseAndFrame(target, 0f)
+        depth.awaitEntered()
+
+        c.stop()
+        assertTrue("the log waits for the keyframe in progress", logging.active)
+        gate.countDown()
+        awaitSaveState { it is CaptureCoordinator.SaveState.Saved }
+        assertFalse(logging.active)
+        target.close()
+
+        val dir = File(runsDir, logging.lastRunName!!)
+        val stages = File(dir, LogKind.PHONE_TIMING.file).readLines().drop(1).map { it.split(",")[1] }
+        assertEquals(listOf("decoded", "keyframe", "depth_done", "aligned", "fused", "shown"), stages)
+        assertEquals("its model update is in the log", 2, File(dir, LogKind.MODEL.file).readLines().size)
+    }
+
+    @Test
+    fun theLogOpensBeforeStartCaptureGoesOut() {
+        val (c, target, logging) = withLogging(on = true)
+        lateinit var session: com.example.reconstruction.input.StreamSession
+        var sentNs = 0L
+        target.onConnected()
+        target.onDownlinkOpened { m ->
+            sent += m
+            if (m is StreamMessage.StartCapture) {
+                sentNs = System.nanoTime()
+                // The glasses answer at once, before the phone has finished starting.
+                session.handle(StreamMessage.CaptureStatus(CaptureState.STARTING, m.runId, ""))
+            }
+            true
+        }
+        session = target.newSession { _, _, _ -> NoDecoder }
+        session.handle(StreamMessage.DeviceInfo("""{"model":"Inmo Air2","deviceId":"glasses-1","imu":true}"""))
+        target.tick()
+        val beforeNs = System.nanoTime()
+        assertTrue(c.startRecordOnly())
+        c.stop()
+        target.close()
+
+        val dir = File(runsDir, logging.lastRunName!!)
+        assertEquals(
+            "the glasses' first answer is in stream.bin, after the set-up",
+            listOf("7", "12"), File(dir, RunFiles.STREAM_INDEX).readLines().drop(1).map { it.split(",")[1] },
+        )
+        val events = File(dir, LogKind.EVENTS.file).readLines().drop(1).map { it.split(",") }
+        assertEquals(listOf("phase", "CAPTURING"), events[0].drop(1))
+        assertEquals("capture_status", events[1][1])
+        assertTrue("the phase is logged as StartCapture goes out", events[0][0].toLong() in beforeNs..sentNs)
+        val startNs = JSONObject(File(dir, RunFiles.RUN_JSON).readText()).getJSONObject("start").getLong("phoneNs")
+        assertTrue("run.json's start is no later than StartCapture", startNs in beforeNs..sentNs)
+    }
+
+    @Test
+    fun anUnloggedCapturesLateFinishLeavesTheNextRunsLogAlone() {
+        var logOn = false
+        val folderWanted = CountDownLatch(1)
+        val saves = Semaphore(0)
+        lateinit var target: CaptureCoordinator
+        val c = SessionController({ nowMs }, autostart = false, logging = { logOn }) { target.onPhaseChanged(it) }
+        val logging = CaptureLogging({ files }, System::nanoTime, { startedAt.atOffset(ZoneOffset.UTC) }, "test-1.0")
+        target = CaptureCoordinator(
+            { nowMs }, c, listener, direct, { depth }, { ReconSettings(logging = logOn) }, autostart = false,
+            fusionFactory = { FakeFusion().also { fusions += it } },
+            // A capture's finish asks for the models folder for its depth index, after the pipeline is idle
+            // and before it ends its log: holding it there keeps that capture finishing.
+            modelsDir = {
+                assertTrue(folderWanted.await(5, TimeUnit.SECONDS))
+                models
+            },
+            saveDepth = true,
+            wallClock = { startedAt },
+            saverFactory = { dir -> ModelSaver(dir).also { saves.release() } },
+            logging = logging,
+        ).also { coordinators += it }
+        target.onConnected()
+        val session = target.newSession { _, _, _ -> NoDecoder }
+        session.handle(config)
+        session.handle(intrinsics)
+        session.handle(pose(5f))
+        target.tick()
+
+        assertTrue(c.start()) // not logged
+        assertNull(logging.lastRunName)
+        c.stop() // its finish waits for the folder
+        c.newCapture()
+        logOn = true
+        assertTrue(c.start()) // logged
+        val logged = logging.lastRunName!!
+
+        folderWanted.countDown()
+        assertTrue("the first capture finished", saves.tryAcquire(5, TimeUnit.SECONDS))
+        assertTrue("the newer run is still logged", logging.active)
+        assertEquals(logged, logging.lastRunName)
     }
 }

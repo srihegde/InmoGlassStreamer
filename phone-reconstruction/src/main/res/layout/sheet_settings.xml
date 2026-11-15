@@ -24,7 +24,7 @@
             android:textSize="18sp"
             android:textStyle="bold" />
 
-        <!-- Input: only the Mac recording works for now. -->
+        <!-- Input: what the phone listens to. -->
         <View style="@style/Widget.RoomReconstruction.Divider" />
 
         <LinearLayout
@@ -39,6 +39,7 @@
                 android:text="@string/setting_input" />
 
             <RadioGroup
+                android:id="@+id/input_group"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content">
 
@@ -47,7 +48,6 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:minHeight="48dp"
-                    android:checked="true"
                     android:text="@string/input_mac"
                     android:textColor="@color/button_text" />
 
@@ -56,8 +56,44 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:minHeight="48dp"
-                    android:enabled="false"
                     android:text="@string/input_glasses"
+                    android:textColor="@color/button_text" />
+            </RadioGroup>
+        </LinearLayout>
+
+        <!-- Tracking: what the phone's tracker tracks with. -->
+        <View style="@style/Widget.RoomReconstruction.Divider" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:paddingTop="8dp"
+            android:paddingBottom="4dp">
+
+            <TextView
+                style="@style/Widget.RoomReconstruction.SettingKey"
+                android:text="@string/setting_tracking" />
+
+            <RadioGroup
+                android:id="@+id/tracking_group"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content">
+
+                <RadioButton
+                    android:id="@+id/tracking_camera"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:text="@string/tracking_camera"
+                    android:textColor="@color/button_text" />
+
+                <RadioButton
+                    android:id="@+id/tracking_camera_imu"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:text="@string/tracking_camera_imu"
                     android:textColor="@color/button_text" />
             </RadioGroup>
         </LinearLayout>
@@ -212,6 +248,178 @@
                     android:importantForAccessibility="no" />
             </LinearLayout>
         </LinearLayout>
+
+        <View style="@style/Widget.RoomReconstruction.Divider" />
+
+        <LinearLayout
+            android:id="@+id/resolution_row"
+            style="@style/Widget.RoomReconstruction.SettingRow">
+
+            <TextView
+                style="@style/Widget.RoomReconstruction.SettingKey"
+                android:text="@string/setting_resolution" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/resolution_value"
+                    style="@style/Widget.RoomReconstruction.SettingValue" />
+
+                <Space
+                    android:layout_width="0dp"
+                    android:layout_height="0dp"
+                    android:layout_weight="1" />
+
+                <TextView
+                    style="@style/Widget.RoomReconstruction.SettingNote"
+                    android:layout_marginStart="0dp"
+                    android:text="@string/chevron"
+                    android:textSize="20sp"
+                    android:importantForAccessibility="no" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <View style="@style/Widget.RoomReconstruction.Divider" />
+
+        <LinearLayout
+            android:id="@+id/frame_rate_row"
+            style="@style/Widget.RoomReconstruction.SettingRow">
+
+            <TextView
+                style="@style/Widget.RoomReconstruction.SettingKey"
+                android:text="@string/setting_frame_rate" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/frame_rate_value"
+                    style="@style/Widget.RoomReconstruction.SettingValue" />
+
+                <Space
+                    android:layout_width="0dp"
+                    android:layout_height="0dp"
+                    android:layout_weight="1" />
+
+                <TextView
+                    style="@style/Widget.RoomReconstruction.SettingNote"
+                    android:layout_marginStart="0dp"
+                    android:text="@string/chevron"
+                    android:textSize="20sp"
+                    android:importantForAccessibility="no" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <View style="@style/Widget.RoomReconstruction.Divider" />
+
+        <LinearLayout
+            android:id="@+id/bitrate_row"
+            style="@style/Widget.RoomReconstruction.SettingRow">
+
+            <TextView
+                style="@style/Widget.RoomReconstruction.SettingKey"
+                android:text="@string/setting_bitrate" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/bitrate_value"
+                    style="@style/Widget.RoomReconstruction.SettingValue" />
+
+                <Space
+                    android:layout_width="0dp"
+                    android:layout_height="0dp"
+                    android:layout_weight="1" />
+
+                <TextView
+                    style="@style/Widget.RoomReconstruction.SettingNote"
+                    android:layout_marginStart="0dp"
+                    android:text="@string/chevron"
+                    android:textSize="20sp"
+                    android:importantForAccessibility="no" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <View style="@style/Widget.RoomReconstruction.Divider" />
+
+        <LinearLayout
+            android:id="@+id/keyframe_row"
+            style="@style/Widget.RoomReconstruction.SettingRow">
+
+            <TextView
+                style="@style/Widget.RoomReconstruction.SettingKey"
+                android:text="@string/setting_keyframe_interval" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/keyframe_value"
+                    style="@style/Widget.RoomReconstruction.SettingValue" />
+
+                <Space
+                    android:layout_width="0dp"
+                    android:layout_height="0dp"
+                    android:layout_weight="1" />
+
+                <TextView
+                    style="@style/Widget.RoomReconstruction.SettingNote"
+                    android:layout_marginStart="0dp"
+                    android:text="@string/chevron"
+                    android:textSize="20sp"
+                    android:importantForAccessibility="no" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- Read-only: the calibrations come from the Mac with adb push. -->
+        <View style="@style/Widget.RoomReconstruction.Divider" />
+
+        <LinearLayout
+            android:id="@+id/calibration_row"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="56dp"
+            android:orientation="vertical"
+            android:paddingTop="8dp"
+            android:paddingBottom="8dp">
+
+            <TextView
+                style="@style/Widget.RoomReconstruction.SettingKey"
+                android:text="@string/setting_calibration" />
+
+            <TextView
+                android:id="@+id/calibration_value"
+                style="@style/Widget.RoomReconstruction.SettingValue"
+                android:layout_marginTop="2dp" />
+        </LinearLayout>
+
+        <View style="@style/Widget.RoomReconstruction.Divider" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/logging_switch"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="56dp"
+            android:text="@string/setting_logging"
+            android:textColor="@color/text_primary" />
 
         <View style="@style/Widget.RoomReconstruction.Divider" />
 

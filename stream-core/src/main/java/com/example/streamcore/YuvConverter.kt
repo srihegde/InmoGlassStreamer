@@ -62,6 +62,15 @@ object YuvConverter {
         pixelStride: Int,
         offset: Int = 0,
     ) {
+        if (pixelStride == 1) {
+            // Whole rows at a time: byte-by-byte puts are too slow for 1280x720 on the glasses.
+            val rows = destination.duplicate()
+            for (row in 0 until height) {
+                (rows as Buffer).position(offset + row * rowStride)
+                rows.put(source, row * width, width)
+            }
+            return
+        }
         for (row in 0 until height) {
             val sourceRow = row * width
             val destinationRow = offset + row * rowStride
@@ -78,6 +87,7 @@ object YuvConverter {
      */
     fun readPlane(source: ByteBuffer, width: Int, height: Int, rowStride: Int, pixelStride: Int): ByteArray {
         val plane = ByteArray(width * height)
+        if (plane.isEmpty()) return plane
         if (pixelStride == 1) {
             // Whole rows at a time. The cast picks Buffer.position(int), which older Android also has.
             val rows = source.duplicate()
@@ -86,11 +96,18 @@ object YuvConverter {
                 rows.get(plane, row * width, width)
             }
         } else {
+            // Each row's span copied out in one go, then picked apart: per-byte gets from the
+            // camera's buffer are too slow for 1280x720 on the glasses. The last row may end at its
+            // last pixel, so only the span is read, not the whole stride.
+            val rows = source.duplicate()
+            val span = (width - 1) * pixelStride + 1
+            val scratch = ByteArray(span)
             for (row in 0 until height) {
-                val sourceRow = row * rowStride
+                (rows as Buffer).position(row * rowStride)
+                rows.get(scratch, 0, span)
                 val planeRow = row * width
                 for (col in 0 until width) {
-                    plane[planeRow + col] = source.get(sourceRow + col * pixelStride)
+                    plane[planeRow + col] = scratch[col * pixelStride]
                 }
             }
         }

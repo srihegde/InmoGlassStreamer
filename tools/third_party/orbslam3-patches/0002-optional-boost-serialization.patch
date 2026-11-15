@@ -1,0 +1,522 @@
+diff --git a/Thirdparty/DBoW2/DBoW2/BowVector.h b/Thirdparty/DBoW2/DBoW2/BowVector.h
+index a7a12a9..6fb81ad 100644
+--- a/Thirdparty/DBoW2/DBoW2/BowVector.h
++++ b/Thirdparty/DBoW2/DBoW2/BowVector.h
+@@ -14,8 +14,10 @@
+ #include <map>
+ #include <vector>
+ 
++#ifdef ORBSLAM3_WITH_SERIALIZATION
+ #include <boost/serialization/serialization.hpp>
+ #include <boost/serialization/map.hpp>
++#endif
+ 
+ namespace DBoW2 {
+ 
+@@ -59,12 +61,14 @@ enum ScoringType
+ class BowVector: 
+ 	public std::map<WordId, WordValue>
+ {
++#ifdef ORBSLAM3_WITH_SERIALIZATION
+     friend class boost::serialization::access;
+     template<class Archive>
+     void serialize(Archive& ar, const int version)
+     {
+         ar & boost::serialization::base_object<std::map<WordId, WordValue> >(*this);
+     }
++#endif
+ 
+ public:
+ 
+diff --git a/Thirdparty/DBoW2/DBoW2/FeatureVector.h b/Thirdparty/DBoW2/DBoW2/FeatureVector.h
+index 426f36d..7105b44 100644
+--- a/Thirdparty/DBoW2/DBoW2/FeatureVector.h
++++ b/Thirdparty/DBoW2/DBoW2/FeatureVector.h
+@@ -15,8 +15,10 @@
+ #include <vector>
+ #include <iostream>
+ 
++#ifdef ORBSLAM3_WITH_SERIALIZATION
+ #include <boost/serialization/serialization.hpp>
+ #include <boost/serialization/map.hpp>
++#endif
+ 
+ namespace DBoW2 {
+ 
+@@ -24,12 +26,14 @@ namespace DBoW2 {
+ class FeatureVector: 
+   public std::map<NodeId, std::vector<unsigned int> >
+ {
++#ifdef ORBSLAM3_WITH_SERIALIZATION
+     friend class boost::serialization::access;
+     template<class Archive>
+     void serialize(Archive& ar, const int version)
+     {
+         ar & boost::serialization::base_object<std::map<NodeId, std::vector<unsigned int> > >(*this);
+     }
++#endif
+ 
+ public:
+ 
+diff --git a/include/Atlas.h b/include/Atlas.h
+index e1e2717..ab492d3 100644
+--- a/include/Atlas.h
++++ b/include/Atlas.h
+@@ -28,8 +28,10 @@
+ 
+ #include <set>
+ #include <mutex>
++#ifdef ORBSLAM3_WITH_SERIALIZATION
+ #include <boost/serialization/vector.hpp>
+ #include <boost/serialization/export.hpp>
++#endif
+ 
+ 
+ namespace ORB_SLAM3
+@@ -48,6 +50,7 @@ class Pinhole;
+ 
+ class Atlas
+ {
++#ifdef ORBSLAM3_WITH_SERIALIZATION
+     friend class boost::serialization::access;
+ 
+     template<class Archive>
+@@ -68,6 +71,7 @@ class Atlas
+         ar & GeometricCamera::nNextId;
+         ar & mnLastInitKFidMap;
+     }
++#endif
+ 
+ public:
+     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+diff --git a/include/CameraModels/GeometricCamera.h b/include/CameraModels/GeometricCamera.h
+index 6a4f5d6..34d7752 100644
+--- a/include/CameraModels/GeometricCamera.h
++++ b/include/CameraModels/GeometricCamera.h
+@@ -25,12 +25,14 @@
+ #include <opencv2/imgproc/imgproc.hpp>
+ #include <opencv2/features2d/features2d.hpp>
+ 
++#ifdef ORBSLAM3_WITH_SERIALIZATION
+ #include <boost/serialization/serialization.hpp>
+ #include <boost/serialization/access.hpp>
+ #include <boost/serialization/base_object.hpp>
+ #include <boost/serialization/export.hpp>
+ #include <boost/serialization/vector.hpp>
+ #include <boost/serialization/assume_abstract.hpp>
++#endif
+ 
+ #include <sophus/se3.hpp>
+ 
+@@ -42,6 +44,7 @@
+ namespace ORB_SLAM3 {
+     class GeometricCamera {
+ 
++#ifdef ORBSLAM3_WITH_SERIALIZATION
+         friend class boost::serialization::access;
+ 
+         template<class Archive>
+@@ -51,6 +54,7 @@ namespace ORB_SLAM3 {
+             ar & mnType;
+             ar & mvParameters;
+         }
++#endif
+ 
+ 
+     public:
+diff --git a/include/CameraModels/KannalaBrandt8.h b/include/CameraModels/KannalaBrandt8.h
+index b8fd2ed..29c2e28 100644
+--- a/include/CameraModels/KannalaBrandt8.h
++++ b/include/CameraModels/KannalaBrandt8.h
+@@ -29,6 +29,7 @@
+ namespace ORB_SLAM3 {
+     class KannalaBrandt8 : public GeometricCamera {
+ 
++#ifdef ORBSLAM3_WITH_SERIALIZATION
+     friend class boost::serialization::access;
+ 
+     template<class Archive>
+@@ -37,6 +38,7 @@ namespace ORB_SLAM3 {
+         ar & boost::serialization::base_object<GeometricCamera>(*this);
+         ar & const_cast<float&>(precision);
+     }
++#endif
+ 
+     public:
+         KannalaBrandt8() : precision(1e-6) {
+diff --git a/include/CameraModels/Pinhole.h b/include/CameraModels/Pinhole.h
+index d9b3744..3050caa 100644
+--- a/include/CameraModels/Pinhole.h
++++ b/include/CameraModels/Pinhole.h
+@@ -28,6 +28,7 @@
+ namespace ORB_SLAM3 {
+     class Pinhole : public GeometricCamera {
+ 
++#ifdef ORBSLAM3_WITH_SERIALIZATION
+     friend class boost::serialization::access;
+ 
+     template<class Archive>
+@@ -35,6 +36,7 @@ namespace ORB_SLAM3 {
+     {
+         ar & boost::serialization::base_object<GeometricCamera>(*this);
+     }
++#endif
+ 
+     public:
+         Pinhole() {
+diff --git a/include/ImuTypes.h b/include/ImuTypes.h
+index ac78d36..e445753 100644
+--- a/include/ImuTypes.h
++++ b/include/ImuTypes.h
+@@ -31,8 +31,10 @@
+ 
+ #include "SerializationUtils.h"
+ 
++#ifdef ORBSLAM3_WITH_SERIALIZATION
+ #include <boost/serialization/serialization.hpp>
+ #include <boost/serialization/vector.hpp>
++#endif
+ 
+ namespace ORB_SLAM3
+ {
+@@ -61,6 +63,7 @@ public:
+ //IMU biases (gyro and accelerometer)
+ class Bias
+ {
++#ifdef ORBSLAM3_WITH_SERIALIZATION
+     friend class boost::serialization::access;
+     template<class Archive>
+     void serialize(Archive & ar, const unsigned int version)
+@@ -73,6 +76,7 @@ class Bias
+         ar & bwy;
+         ar & bwz;
+     }
++#endif
+ 
+ public:
+     Bias():bax(0),bay(0),baz(0),bwx(0),bwy(0),bwz(0){}
+@@ -91,6 +95,7 @@ public:
+ //IMU calibration (Tbc, Tcb, noise)
+ class Calib
+ {
++#ifdef ORBSLAM3_WITH_SERIALIZATION
+     friend class boost::serialization::access;
+     template<class Archive>
+     void serialize(Archive & ar, const unsigned int version)
+@@ -103,6 +108,7 @@ class Calib
+ 
+         ar & mbIsSet;
+     }
++#endif
+ 
+ public:
+ 
+@@ -142,6 +148,7 @@ public:
+ //Preintegration of Imu Measurements
+ class Preintegrated
+ {
++#ifdef ORBSLAM3_WITH_SERIALIZATION
+     friend class boost::serialization::access;
+     template<class Archive>
+     void serialize(Archive & ar, const unsigned int version)
+@@ -167,6 +174,7 @@ class Preintegrated
+         ar & boost::serialization::make_array(db.data(), db.size());
+         ar & mvMeasurements;
+     }
++#endif
+ 
+ public:
+     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+@@ -230,6 +238,7 @@ private:
+ 
+     struct integrable
+     {
++#ifdef ORBSLAM3_WITH_SERIALIZATION
+         template<class Archive>
+         void serialize(Archive & ar, const unsigned int version)
+         {
+@@ -237,6 +246,7 @@ private:
+             ar & boost::serialization::make_array(w.data(), w.size());
+             ar & t;
+         }
++#endif
+ 
+         EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+         integrable(){}
+diff --git a/include/KeyFrame.h b/include/KeyFrame.h
+index 1b8d1c4..080adf0 100644
+--- a/include/KeyFrame.h
++++ b/include/KeyFrame.h
+@@ -34,9 +34,11 @@
+ 
+ #include <mutex>
+ 
++#ifdef ORBSLAM3_WITH_SERIALIZATION
+ #include <boost/serialization/base_object.hpp>
+ #include <boost/serialization/vector.hpp>
+ #include <boost/serialization/map.hpp>
++#endif
+ 
+ 
+ namespace ORB_SLAM3
+@@ -51,6 +53,7 @@ class GeometricCamera;
+ 
+ class KeyFrame
+ {
++#ifdef ORBSLAM3_WITH_SERIALIZATION
+     friend class boost::serialization::access;
+ 
+     template<class Archive>
+@@ -191,6 +194,7 @@ class KeyFrame
+         ar & boost::serialization::make_array(mOwb.data(), mOwb.size());
+         ar & mbHasVelocity;
+     }
++#endif
+ 
+ public:
+     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+diff --git a/include/KeyFrameDatabase.h b/include/KeyFrameDatabase.h
+index e1236c9..1638808 100644
+--- a/include/KeyFrameDatabase.h
++++ b/include/KeyFrameDatabase.h
+@@ -29,9 +29,11 @@
+ #include "ORBVocabulary.h"
+ #include "Map.h"
+ 
++#ifdef ORBSLAM3_WITH_SERIALIZATION
+ #include <boost/serialization/base_object.hpp>
+ #include <boost/serialization/vector.hpp>
+ #include <boost/serialization/list.hpp>
++#endif
+ 
+ #include<mutex>
+ 
+@@ -46,6 +48,7 @@ class Map;
+ 
+ class KeyFrameDatabase
+ {
++#ifdef ORBSLAM3_WITH_SERIALIZATION
+     friend class boost::serialization::access;
+ 
+     template<class Archive>
+@@ -53,6 +56,7 @@ class KeyFrameDatabase
+     {
+         ar & mvBackupInvertedFileId;
+     }
++#endif
+ 
+ public:
+     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+diff --git a/include/LoopClosing.h b/include/LoopClosing.h
+index c9ccb26..a7a0a34 100644
+--- a/include/LoopClosing.h
++++ b/include/LoopClosing.h
+@@ -28,7 +28,6 @@
+ 
+ #include "KeyFrameDatabase.h"
+ 
+-#include <boost/algorithm/string.hpp>
+ #include <thread>
+ #include <mutex>
+ #include "Thirdparty/g2o/g2o/types/types_seven_dof_expmap.h"
+diff --git a/include/Map.h b/include/Map.h
+index d9d22a7..44425ed 100644
+--- a/include/Map.h
++++ b/include/Map.h
+@@ -26,7 +26,9 @@
+ #include <set>
+ #include <mutex>
+ 
++#ifdef ORBSLAM3_WITH_SERIALIZATION
+ #include <boost/serialization/base_object.hpp>
++#endif
+ 
+ 
+ namespace ORB_SLAM3
+@@ -39,6 +41,7 @@ class KeyFrameDatabase;
+ 
+ class Map
+ {
++#ifdef ORBSLAM3_WITH_SERIALIZATION
+     friend class boost::serialization::access;
+ 
+     template<class Archive>
+@@ -65,6 +68,7 @@ class Map
+         ar & mbIMU_BA1;
+         ar & mbIMU_BA2;
+     }
++#endif
+ 
+ public:
+     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+diff --git a/include/MapPoint.h b/include/MapPoint.h
+index 29cb420..dca08a5 100644
+--- a/include/MapPoint.h
++++ b/include/MapPoint.h
+@@ -30,9 +30,11 @@
+ #include <opencv2/core/core.hpp>
+ #include <mutex>
+ 
++#ifdef ORBSLAM3_WITH_SERIALIZATION
+ #include <boost/serialization/serialization.hpp>
+ #include <boost/serialization/array.hpp>
+ #include <boost/serialization/map.hpp>
++#endif
+ 
+ namespace ORB_SLAM3
+ {
+@@ -44,6 +46,7 @@ class Frame;
+ class MapPoint
+ {
+ 
++#ifdef ORBSLAM3_WITH_SERIALIZATION
+     friend class boost::serialization::access;
+     template<class Archive>
+     void serialize(Archive & ar, const unsigned int version)
+@@ -101,6 +104,7 @@ class MapPoint
+         ar & mfMaxDistance;
+ 
+     }
++#endif
+ 
+ 
+ public:
+diff --git a/include/SerializationUtils.h b/include/SerializationUtils.h
+index 814d325..2ec17f8 100644
+--- a/include/SerializationUtils.h
++++ b/include/SerializationUtils.h
+@@ -19,8 +19,10 @@
+ #ifndef SERIALIZATION_UTILS_H
+ #define SERIALIZATION_UTILS_H
+ 
++#ifdef ORBSLAM3_WITH_SERIALIZATION
+ #include <boost/serialization/serialization.hpp>
+ #include <boost/serialization/vector.hpp>
++#endif
+ 
+ #include <sophus/se3.hpp>
+ #include <Eigen/Core>
+@@ -33,6 +35,7 @@
+ namespace ORB_SLAM3
+ {
+ 
++#ifdef ORBSLAM3_WITH_SERIALIZATION
+ template <class Archive>
+ void serializeSophusSE3(Archive &ar, Sophus::SE3f &T, const unsigned int version)
+ {
+@@ -161,6 +164,8 @@ void serializeVectorKeyPoints(Archive& ar, const std::vector<cv::KeyPoint>& vKP,
+     }
+ }
+ 
++#endif // ORBSLAM3_WITH_SERIALIZATION
++
+ } // namespace ORB_SLAM3
+ 
+ #endif // SERIALIZATION_UTILS_H
+diff --git a/include/System.h b/include/System.h
+index 78a1ca4..a765a70 100644
+--- a/include/System.h
++++ b/include/System.h
+@@ -191,10 +191,12 @@ public:
+ 
+ private:
+ 
++#ifdef ORBSLAM3_WITH_SERIALIZATION
+     void SaveAtlas(int type);
+     bool LoadAtlas(int type);
+ 
+     string CalculateCheckSum(string filename, int type);
++#endif
+ 
+     // Input sensor
+     eSensor mSensor;
+diff --git a/src/CameraModels/KannalaBrandt8.cpp b/src/CameraModels/KannalaBrandt8.cpp
+index e5d067d..e5c5cd5 100644
+--- a/src/CameraModels/KannalaBrandt8.cpp
++++ b/src/CameraModels/KannalaBrandt8.cpp
+@@ -18,7 +18,9 @@
+ 
+ #include "KannalaBrandt8.h"
+ 
++#ifdef ORBSLAM3_WITH_SERIALIZATION
+ #include <boost/serialization/export.hpp>
++#endif
+ 
+ //BOOST_CLASS_EXPORT_IMPLEMENT(ORB_SLAM3::KannalaBrandt8)
+ 
+diff --git a/src/CameraModels/Pinhole.cpp b/src/CameraModels/Pinhole.cpp
+index 816e4dc..9092b65 100644
+--- a/src/CameraModels/Pinhole.cpp
++++ b/src/CameraModels/Pinhole.cpp
+@@ -18,7 +18,9 @@
+ 
+ #include "Pinhole.h"
+ 
++#ifdef ORBSLAM3_WITH_SERIALIZATION
+ #include <boost/serialization/export.hpp>
++#endif
+ 
+ //BOOST_CLASS_EXPORT_IMPLEMENT(ORB_SLAM3::Pinhole)
+ 
+diff --git a/src/System.cc b/src/System.cc
+index 1882778..6eca040 100644
+--- a/src/System.cc
++++ b/src/System.cc
+@@ -22,6 +22,7 @@
+ #include "Converter.h"
+ #include <thread>
+ #include <iomanip>
++#ifdef ORBSLAM3_WITH_SERIALIZATION
+ #include <openssl/md5.h>
+ #include <boost/serialization/base_object.hpp>
+ #include <boost/serialization/string.hpp>
+@@ -31,6 +32,7 @@
+ #include <boost/archive/binary_oarchive.hpp>
+ #include <boost/archive/xml_iarchive.hpp>
+ #include <boost/archive/xml_oarchive.hpp>
++#endif
+ 
+ namespace ORB_SLAM3
+ {
+@@ -153,7 +155,12 @@ System::System(const string &strVocFile, const string &strSettingsFile, const eS
+         // Load the file with an earlier session
+         //clock_t start = clock();
+         cout << "Initialization of Atlas from file: " << mStrLoadAtlasFromFile << endl;
++#ifdef ORBSLAM3_WITH_SERIALIZATION
+         bool isRead = LoadAtlas(FileType::BINARY_FILE);
++#else
++        cerr << "This build can't load maps (built without ORBSLAM3_WITH_SERIALIZATION)" << endl;
++        bool isRead = false;
++#endif
+ 
+         if(!isRead)
+         {
+@@ -528,8 +535,12 @@ void System::Shutdown()
+ 
+     if(!mStrSaveAtlasToFile.empty())
+     {
++#ifdef ORBSLAM3_WITH_SERIALIZATION
+         Verbose::PrintMess("Atlas saving to file " + mStrSaveAtlasToFile, Verbose::VERBOSITY_NORMAL);
+         SaveAtlas(FileType::BINARY_FILE);
++#else
++        cerr << "Not saving the atlas: this build can't save maps (built without ORBSLAM3_WITH_SERIALIZATION)" << endl;
++#endif
+     }
+ 
+ #ifdef REGISTER_TIMES
+@@ -1378,6 +1389,7 @@ void System::InsertTrackTime(double& time)
+ }
+ #endif
+ 
++#ifdef ORBSLAM3_WITH_SERIALIZATION
+ void System::SaveAtlas(int type){
+     if(!mStrSaveAtlasToFile.empty())
+     {
+@@ -1523,5 +1535,7 @@ string System::CalculateCheckSum(string filename, int type)
+     return checksum;
+ }
+ 
++#endif // ORBSLAM3_WITH_SERIALIZATION
++
+ } //namespace ORB_SLAM
+ 

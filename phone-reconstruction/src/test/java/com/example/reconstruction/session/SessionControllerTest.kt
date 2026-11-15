@@ -1,8 +1,10 @@
 package com.example.reconstruction.session
 
 import com.example.reconstruction.input.InputStatus
+import com.example.reconstruction.tracking.FusionGate
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -10,8 +12,10 @@ class SessionControllerTest {
     private var nowMs = 1_000L
     private val changes = mutableListOf<SessionState>()
 
+    private var logging = false
+
     private fun controller(autostart: Boolean = false) =
-        SessionController({ nowMs }, autostart) { changes += it }
+        SessionController({ nowMs }, autostart, logging = { logging }) { changes += it }
 
     private fun SessionController.capturing(): SessionController {
         inputChanged(InputStatus.READY)
@@ -329,5 +333,328 @@ class SessionControllerTest {
         c.inputChanged(InputStatus.DISCONNECTED)
         assertEquals(1, changes.size)
         assertEquals(Phase.DONE, changes.single().phase)
+    }
+
+    @Test
+    fun aFailedStartGoesBackToReadyWithTheReason() {
+        val c = controller().capturing()
+        nowMs += 3_000
+        c.startFailed("Camera 0 is in use")
+        assertEquals(Phase.READY, c.state.phase)
+        assertEquals("Camera 0 is in use", c.state.cameraError)
+        assertEquals(0L, c.state.elapsedMs)
+        assertTrue(c.state.canStart)
+        assertTrue(c.start())
+        assertEquals("Start clears it", null, c.state.cameraError)
+    }
+
+    @Test
+    fun aFailedStartWhilePausedGoesBackToReadyToo() {
+        val c = controller().capturing()
+        c.pause()
+        c.startFailed("x")
+        assertEquals(Phase.READY, c.state.phase)
+    }
+
+    @Test
+    fun aFailedStartOutsideACaptureChangesNothing() {
+        val c = controller()
+        c.inputChanged(InputStatus.READY)
+        val before = changes.size
+        c.startFailed("x")
+        assertEquals(before, changes.size)
+        c.start()
+        c.stop()
+        c.startFailed("x")
+        assertEquals(Phase.DONE, c.state.phase)
+        assertEquals(null, c.state.cameraError)
+    }
+
+    @Test
+    fun theInputGoingAwayClearsTheCameraError() {
+        val c = controller().capturing()
+        c.startFailed("x")
+        c.inputChanged(InputStatus.READY)
+        assertEquals("x", c.state.cameraError)
+        c.inputChanged(InputStatus.DISCONNECTED)
+        assertEquals(null, c.state.cameraError)
+    }
+
+    @Test
+    fun needsCalibrationCantStart() {
+        val c = controller()
+        c.inputChanged(InputStatus.NEEDS_CALIBRATION)
+        assertFalse(c.state.canStart)
+        assertFalse(c.start())
+    }
+
+    @Test
+    fun aCameraStoppingMidCapturePausesWithTheReasonUntilResume() {
+        val c = controller().capturing()
+        nowMs += 4_000
+        c.cameraStopped("Camera 0 was disconnected")
+        assertEquals(Phase.PAUSED, c.state.phase)
+        assertEquals("Camera 0 was disconnected", c.state.cameraError)
+        assertEquals("capture time stops with the camera", 4_000L, c.state.elapsedMs)
+        c.cameraStopped("again")
+        assertEquals("while paused only the reason changes", "again", c.state.cameraError)
+        assertEquals(Phase.PAUSED, c.state.phase)
+        c.resume()
+        assertEquals(Phase.CAPTURING, c.state.phase)
+        assertEquals(null, c.state.cameraError)
+    }
+
+    @Test
+    fun stopClearsTheCameraError() {
+        val c = controller().capturing()
+        c.cameraStopped("x")
+        c.stop()
+        assertEquals(Phase.DONE, c.state.phase)
+        assertEquals(null, c.state.cameraError)
+        c.newCapture()
+        assertEquals(null, c.state.cameraError)
+    }
+
+    @Test
+    fun withAutostartACameraStoppingMidCaptureEndsIt() {
+        // Nobody would press Resume: the capture finishes, as when the input goes away.
+        val c = controller(autostart = true)
+        var stopRequested = false
+        c.onStopRequested = { stopRequested = true }
+        c.capturing()
+        nowMs += 4_000
+        c.cameraStopped("Camera 0 was disconnected")
+        assertEquals(Phase.DONE, c.state.phase)
+        assertEquals(4_000L, c.state.elapsedMs)
+        assertTrue(stopRequested)
+    }
+
+    @Test
+    fun aCameraStoppingOutsideACaptureChangesNothing() {
+        val c = controller()
+        c.inputChanged(InputStatus.READY)
+        val before = changes.size
+        c.cameraStopped("x")
+        assertEquals(before, changes.size)
+    }
+
+    @Test
+    fun theTrackersGateIsReportedDuringACapture() {
+        val c = controller().capturing()
+        assertEquals("a capture starts without a gate until the coordinator says", null, c.state.fusionGate)
+
+        c.fusionGateChanged(FusionGate.WAITING_INIT)
+        assertEquals(FusionGate.WAITING_INIT, c.state.fusionGate)
+        assertFalse(c.state.trackingLost)
+
+        c.fusionGateChanged(FusionGate.OPEN)
+        assertEquals(FusionGate.OPEN, c.state.fusionGate)
+        assertFalse(c.state.trackingLost)
+
+        // A pause of the gate is project 1's "Tracking lost" chip too.
+        c.fusionGateChanged(FusionGate.PAUSED_LOST)
+        assertTrue(c.state.trackingLost)
+        assertEquals("lost: look back", CaptureBanner.TRACKING_LOST, StatusText.captureBanner(c.state))
+        c.fusionGateChanged(FusionGate.OPEN)
+        assertFalse(c.state.trackingLost)
+        c.fusionGateChanged(FusionGate.PAUSED_NEW_MAP)
+        assertTrue(c.state.trackingLost)
+        assertEquals("Tracking lost", StatusText.chip(c.state))
+        assertEquals("a new map: go back to a place already scanned", CaptureBanner.TRACKING_NEW_MAP, StatusText.captureBanner(c.state))
+
+        c.pause()
+        assertEquals("kept while paused", FusionGate.PAUSED_NEW_MAP, c.state.fusionGate)
+        c.resume()
+        assertEquals(FusionGate.PAUSED_NEW_MAP, c.state.fusionGate)
+
+        // Once fusion can never resume, the banner says to Stop and save.
+        c.fusionGateChanged(FusionGate.PAUSED_NEW_MAP, forGood = true)
+        assertTrue(c.state.fusionStopped)
+        assertEquals(CaptureBanner.TRACKING_STOPPED, StatusText.captureBanner(c.state))
+        c.stop()
+        assertFalse("not after the capture", c.state.fusionStopped)
+    }
+
+    @Test
+    fun measuringTheScaleShowsDuringACaptureAndStopClearsIt() {
+        val c = controller()
+        c.scaleMeasuringChanged(true)
+        assertFalse("ignored outside a capture", c.state.measuringScale)
+        c.capturing()
+        c.fusionGateChanged(FusionGate.WAITING_INIT)
+        c.scaleMeasuringChanged(true)
+        assertTrue(c.state.measuringScale)
+        assertEquals(CaptureBanner.MEASURING_SCALE, StatusText.captureBanner(c.state))
+        c.fusionGateChanged(FusionGate.OPEN)
+        assertNull(StatusText.captureBanner(c.state))
+        c.stop()
+        assertFalse(c.state.measuringScale)
+    }
+
+    @Test
+    fun stopAndAFailedStartClearTheGate() {
+        val c = controller().capturing()
+        c.fusionGateChanged(FusionGate.PAUSED_LOST)
+        c.stop()
+        assertEquals(null, c.state.fusionGate)
+        assertFalse(c.state.trackingLost)
+
+        c.newCapture()
+        assertTrue(c.start())
+        c.fusionGateChanged(FusionGate.WAITING_INIT)
+        c.startFailed("x")
+        assertEquals(Phase.READY, c.state.phase)
+        assertEquals(null, c.state.fusionGate)
+    }
+
+    @Test
+    fun theGateIsIgnoredOutsideACapture() {
+        val c = controller()
+        c.inputChanged(InputStatus.READY)
+        val before = changes.size
+        c.fusionGateChanged(FusionGate.WAITING_INIT)
+        assertEquals(before, changes.size)
+        assertEquals(null, c.state.fusionGate)
+
+        c.start()
+        c.stop()
+        c.fusionGateChanged(FusionGate.OPEN)
+        assertEquals("a late report after Stop changes nothing", null, c.state.fusionGate)
+    }
+
+    @Test
+    fun aTrackerThatCantOpenGoesBackToReadyWithTheReason() {
+        val c = controller().capturing()
+        c.fusionGateChanged(FusionGate.WAITING_INIT)
+        nowMs += 2_000
+        c.trackerFailed("ORB-SLAM3 failed to start")
+        assertEquals(Phase.READY, c.state.phase)
+        assertEquals("ORB-SLAM3 failed to start", c.state.trackerError)
+        assertEquals(null, c.state.fusionGate)
+        assertEquals(0L, c.state.elapsedMs)
+        assertTrue(c.state.canStart)
+
+        assertTrue(c.start())
+        assertEquals("Start clears it", null, c.state.trackerError)
+        c.pause()
+        c.trackerFailed("x")
+        assertEquals("from PAUSED too", Phase.READY, c.state.phase)
+        c.inputChanged(InputStatus.DISCONNECTED)
+        assertEquals("the input going away clears it", null, c.state.trackerError)
+    }
+
+    @Test
+    fun aTrackerFailureOutsideACaptureChangesNothing() {
+        val c = controller()
+        c.inputChanged(InputStatus.READY)
+        val before = changes.size
+        c.trackerFailed("x")
+        assertEquals(before, changes.size)
+        c.start()
+        c.stop()
+        c.trackerFailed("x")
+        assertEquals(Phase.DONE, c.state.phase)
+        assertEquals(null, c.state.trackerError)
+    }
+
+    @Test
+    fun oneFailedStartShowsOneReason() {
+        val c = controller().capturing()
+        c.trackerFailed("tracker")
+        c.start()
+        c.startFailed("camera")
+        assertEquals("camera", c.state.cameraError)
+        assertEquals(null, c.state.trackerError)
+        c.start()
+        c.trackerFailed("tracker")
+        assertEquals(null, c.state.cameraError)
+        assertEquals("tracker", c.state.trackerError)
+    }
+
+    @Test
+    fun recordOnlyNeedsLoggingAndAConnectedInput() {
+        val c = controller()
+        c.inputChanged(InputStatus.NEEDS_CALIBRATION)
+        assertFalse("not with Logging off", c.canRecordOnly)
+        assertFalse(c.startRecordOnly())
+        assertEquals(Phase.READY, c.state.phase)
+
+        logging = true
+        c.inputChanged(InputStatus.DISCONNECTED)
+        assertFalse("not without an input", c.canRecordOnly)
+        assertFalse(c.startRecordOnly())
+        // Any connected input will do: it needs no calibration, tracking or poses.
+        for (status in listOf(InputStatus.NO_POSES, InputStatus.NEEDS_CALIBRATION, InputStatus.READY)) {
+            c.inputChanged(status)
+            assertTrue(status.name, c.canRecordOnly)
+        }
+        c.inputChanged(InputStatus.NO_POSES)
+        assertTrue(c.startRecordOnly())
+        assertEquals(Phase.CAPTURING, c.state.phase)
+        assertTrue(c.state.recordOnly)
+        assertFalse("not while capturing", c.canRecordOnly)
+        assertFalse(c.startRecordOnly())
+    }
+
+    @Test
+    fun aRecordOnlyCaptureStaysOneUntilNewCapture() {
+        logging = true
+        val c = controller()
+        c.inputChanged(InputStatus.READY)
+        assertTrue(c.startRecordOnly())
+        c.pause()
+        assertTrue(c.state.recordOnly)
+        c.resume()
+        c.stop()
+        assertEquals(Phase.DONE, c.state.phase)
+        assertTrue("Done shows the log", c.state.recordOnly)
+        c.newCapture()
+        assertFalse(c.state.recordOnly)
+        assertTrue(c.start())
+        assertFalse("Start is a normal capture", c.state.recordOnly)
+    }
+
+    @Test
+    fun aRecordOnlyCaptureWhoseCameraDidntStartGoesBackToReady() {
+        logging = true
+        val c = controller()
+        c.inputChanged(InputStatus.NO_POSES)
+        assertTrue(c.startRecordOnly())
+        c.startFailed("busy")
+        assertEquals(Phase.READY, c.state.phase)
+        assertFalse(c.state.recordOnly)
+        assertEquals("busy", c.state.cameraError)
+    }
+
+    @Test
+    fun loggingStoppedShowsUntilTheNextCapture() {
+        logging = true
+        val c = controller()
+        c.loggingStopped()
+        assertFalse("ignored in READY", c.state.loggingStopped)
+        c.capturing()
+        c.loggingStopped()
+        assertTrue(c.state.loggingStopped)
+        assertEquals("the capture carries on", Phase.CAPTURING, c.state.phase)
+        c.pause()
+        assertTrue(c.state.loggingStopped)
+        c.stop()
+        assertTrue("Done still says the log is short", c.state.loggingStopped)
+        c.newCapture()
+        assertFalse(c.state.loggingStopped)
+
+        // The log runs on in DONE until the last keyframes are fused, so it can stop there too.
+        c.capturing()
+        c.stop()
+        c.loggingStopped()
+        assertTrue(c.state.loggingStopped)
+        c.newCapture()
+
+        c.capturing()
+        c.loggingStopped()
+        c.startFailed("x")
+        assertFalse(c.state.loggingStopped)
+        assertTrue(c.startRecordOnly())
+        assertFalse(c.state.loggingStopped)
     }
 }

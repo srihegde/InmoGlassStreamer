@@ -1,0 +1,191 @@
+diff --git a/include/LocalMapping.h b/include/LocalMapping.h
+index dd04a3d..3716e51 100644
+--- a/include/LocalMapping.h
++++ b/include/LocalMapping.h
+@@ -179,7 +179,9 @@ protected:
+     bool mbAcceptKeyFrames;
+     std::mutex mMutexAccept;
+ 
+-    void InitializeIMU(float priorG = 1e2, float priorA = 1e6, bool bFirst = false);
++    // Returns false when it returned early without initialising (reset requested, too few keyframes,
++    // too short a span, or a scale too small), true once it has finished.
++    bool InitializeIMU(float priorG = 1e2, float priorA = 1e6, bool bFirst = false);
+     void ScaleRefinement();
+ 
+     bool bInitializing;
+diff --git a/include/Map.h b/include/Map.h
+index f186c77..f3ee878 100644
+--- a/include/Map.h
++++ b/include/Map.h
+@@ -128,6 +128,9 @@ public:
+     void SetIniertialBA2();
+     bool GetIniertialBA1();
+     bool GetIniertialBA2();
++    // Undo SetIniertialBA1/2 when that VIBA returned early, so LocalMapping tries it again.
++    void ClearIniertialBA1();
++    void ClearIniertialBA2();
+     // SetIniertialBA1/2 mark a VIBA as started, before it runs; these mark it as finished.
+     void SetInertialBA1Done();
+     void SetInertialBA2Done();
+@@ -225,6 +228,7 @@ struct ActiveMapStatus
+     bool hasOriginKF = false;
+     long unsigned int originKFId = 0;
+     Sophus::SE3f originKFTcw;         // the map's first keyframe, world to camera
++    Sophus::SE3f frameTcw;            // the frame, world to camera, when frameTracked: read with originKFTcw
+ };
+ 
+ } //namespace ORB_SLAM3
+diff --git a/src/LocalMapping.cc b/src/LocalMapping.cc
+index 9a412a1..140157f 100644
+--- a/src/LocalMapping.cc
++++ b/src/LocalMapping.cc
+@@ -207,11 +207,18 @@ void LocalMapping::Run()
+                                 cout << "start VIBA 1" << endl;
+                                 Map* pVibaMap = mpCurrentKeyFrame->GetMap();
+                                 pVibaMap->SetIniertialBA1();
++                                bool bVibaDone;
+                                 if (mbMonocular)
+-                                    InitializeIMU(1.f, 1e5, true);
++                                    bVibaDone = InitializeIMU(1.f, 1e5, true);
+                                 else
+-                                    InitializeIMU(1.f, 1e5, true);
+-                                pVibaMap->SetInertialBA1Done();
++                                    bVibaDone = InitializeIMU(1.f, 1e5, true);
++                                // The started flag stays set while it runs, for the readers in Tracking and
++                                // LoopClosing. A VIBA that returned early is marked not started again, so it
++                                // is tried at a later keyframe (upstream never retried it), and not done.
++                                if (bVibaDone)
++                                    pVibaMap->SetInertialBA1Done();
++                                else
++                                    pVibaMap->ClearIniertialBA1();
+ 
+                                 cout << "end VIBA 1" << endl;
+                             }
+@@ -221,11 +228,15 @@ void LocalMapping::Run()
+                                 cout << "start VIBA 2" << endl;
+                                 Map* pVibaMap = mpCurrentKeyFrame->GetMap();
+                                 pVibaMap->SetIniertialBA2();
++                                bool bVibaDone;
+                                 if (mbMonocular)
+-                                    InitializeIMU(0.f, 0.f, true);
++                                    bVibaDone = InitializeIMU(0.f, 0.f, true);
++                                else
++                                    bVibaDone = InitializeIMU(0.f, 0.f, true);
++                                if (bVibaDone)
++                                    pVibaMap->SetInertialBA2Done();
+                                 else
+-                                    InitializeIMU(0.f, 0.f, true);
+-                                pVibaMap->SetInertialBA2Done();
++                                    pVibaMap->ClearIniertialBA2();
+ 
+                                 cout << "end VIBA 2" << endl;
+                             }
+@@ -1174,10 +1185,10 @@ bool LocalMapping::isFinished()
+     return mbFinished;
+ }
+ 
+-void LocalMapping::InitializeIMU(float priorG, float priorA, bool bFIBA)
++bool LocalMapping::InitializeIMU(float priorG, float priorA, bool bFIBA)
+ {
+     if (mbResetRequested)
+-        return;
++        return false;
+ 
+     float minTime;
+     int nMinKF;
+@@ -1194,7 +1205,7 @@ void LocalMapping::InitializeIMU(float priorG, float priorA, bool bFIBA)
+ 
+ 
+     if(mpAtlas->KeyFramesInMap()<nMinKF)
+-        return;
++        return false;
+ 
+     // Retrieve all keyframe in temporal order
+     list<KeyFrame*> lpKF;
+@@ -1208,11 +1219,11 @@ void LocalMapping::InitializeIMU(float priorG, float priorA, bool bFIBA)
+     vector<KeyFrame*> vpKF(lpKF.begin(),lpKF.end());
+ 
+     if(vpKF.size()<nMinKF)
+-        return;
++        return false;
+ 
+     mFirstTs=vpKF.front()->mTimeStamp;
+     if(mpCurrentKeyFrame->mTimeStamp-mFirstTs<minTime)
+-        return;
++        return false;
+ 
+     bInitializing = true;
+ 
+@@ -1276,7 +1287,7 @@ void LocalMapping::InitializeIMU(float priorG, float priorA, bool bFIBA)
+     {
+         cout << "scale too small" << endl;
+         bInitializing=false;
+-        return;
++        return false;
+     }
+ 
+     // Before this line we are not changing the map
+@@ -1427,7 +1438,7 @@ void LocalMapping::InitializeIMU(float priorG, float priorA, bool bFIBA)
+ 
+     mpCurrentKeyFrame->GetMap()->IncreaseChangeIndex();
+ 
+-    return;
++    return true;
+ }
+ 
+ void LocalMapping::ScaleRefinement()
+diff --git a/src/LoopClosing.cc b/src/LoopClosing.cc
+index acb1baa..546ffaf 100644
+--- a/src/LoopClosing.cc
++++ b/src/LoopClosing.cc
+@@ -1871,6 +1871,9 @@ void LoopClosing::MergeLocal2()
+         // Set map initialized
+         pCurrentMap->SetIniertialBA2();
+         pCurrentMap->SetIniertialBA1();
++        // The merge has finished the map's IMU initialisation in place of the VIBAs, which won't run now.
++        pCurrentMap->SetInertialBA2Done();
++        pCurrentMap->SetInertialBA1Done();
+         pCurrentMap->SetImuInitialized();
+ 
+     }
+diff --git a/src/Map.cc b/src/Map.cc
+index a12d985..d232d6d 100644
+--- a/src/Map.cc
++++ b/src/Map.cc
+@@ -316,6 +316,18 @@ bool Map::GetIniertialBA2()
+     return mbIMU_BA2;
+ }
+ 
++void Map::ClearIniertialBA1()
++{
++    unique_lock<mutex> lock(mMutexMap);
++    mbIMU_BA1 = false;
++}
++
++void Map::ClearIniertialBA2()
++{
++    unique_lock<mutex> lock(mMutexMap);
++    mbIMU_BA2 = false;
++}
++
+ void Map::SetInertialBA1Done()
+ {
+     unique_lock<mutex> lock(mMutexMap);
+diff --git a/src/Tracking.cc b/src/Tracking.cc
+index 4692a0c..97e3683 100644
+--- a/src/Tracking.cc
++++ b/src/Tracking.cc
+@@ -1785,6 +1785,13 @@ void Tracking::RecordActiveMapStatus()
+     ActiveMapStatus status;
+     status.valid = true;
+     status.frameTracked = mState==OK && mCurrentFrame.isSet();
++    // Read here, under the map's update lock like the first keyframe's pose below: local mapping
++    // changes mCurrentFrame too (UpdateFrameIMU), so reading it after Track returns could pair a pose
++    // from before a map change with an origin from after it. One of InitializeIMU's UpdateFrameIMU
++    // calls runs outside that lock (upstream), so that race on mCurrentFrame remains; the pose and
++    // origin recorded here are still read together.
++    if(status.frameTracked)
++        status.frameTcw = mCurrentFrame.GetPose();
+     Map* pMap = mpAtlas->GetCurrentMap();
+     if(pMap)
+     {

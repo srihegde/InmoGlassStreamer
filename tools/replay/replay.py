@@ -3,8 +3,11 @@
     python replay.py <file.stream> [--port 8765] [--speed 1.0] [--loop] [--no-adb-forward]
 
 Start the phone app first. This runs `adb forward tcp:PORT tcp:PORT`, waits until the app is
-listening, then sends each message at its recorded time. --loop repeats the frames and poses
-with timestamps that keep counting up; the setup messages are sent once.
+listening, then sends each message at its recorded time. Frames, poses and IMU batches are timed
+(an IMU batch by its first reading); every other message goes out in file order, right after the
+message before it. --loop repeats the frames, poses and IMU batches with timestamps that keep counting
+up; the setup messages are sent once. Whatever the phone sends back (clock pings, commands) is read and
+dropped, so the connection never stalls on it.
 """
 
 import argparse
@@ -15,16 +18,19 @@ import socket
 import statistics
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Callable, Iterator
 
-from streamwire import CameraPose, Frame, encode, read_messages
+from streamwire import CameraPose, Frame, ImuBatch, encode, read_messages
 
 DEFAULT_PORT = 8765
 # How long a new connection must stay open before we trust that the app, not adb, accepted it.
 _SETTLE_S = 0.3
+# After the last message, how long to wait for the phone to close its end before closing ours.
+_CLOSE_GRACE_S = 1.0
 
 
 def _timestamp_us(msg) -> int | None:
@@ -33,6 +39,8 @@ def _timestamp_us(msg) -> int | None:
         return msg.pts_us
     if isinstance(msg, CameraPose):
         return msg.t_us
+    if isinstance(msg, ImuBatch):
+        return msg.samples[0].timestamp_ns // 1000
     return None
 
 
@@ -40,21 +48,30 @@ def schedule(messages: list, speed: float) -> list[tuple[float, object]]:
     """Pairs each message with the second to send it at, counted from the start of the replay.
 
     The first timed message goes out at 0.0 and the others by their timestamps, divided by [speed].
-    Messages without a timestamp go out at 0.0.
+    A message without a timestamp (DeviceInfo, CalibrationInfo, FrameTiming, GlassesStats and the
+    rest) goes out right after the message before it, so the file's order is kept.
     """
     stamps = [_timestamp_us(m) for m in messages]
     start = next((t for t in stamps if t is not None), 0)
-    return [(0.0 if t is None else (t - start) / 1e6 / speed, m) for m, t in zip(messages, stamps)]
+    result = []
+    offset = 0.0
+    for msg, t in zip(messages, stamps):
+        if t is not None:
+            offset = (t - start) / 1e6 / speed
+        result.append((offset, msg))
+    return result
 
 
 def shift_timestamps(messages: list, offset_us: int) -> list:
-    """Returns the messages with [offset_us] added to every Frame.pts_us and CameraPose.t_us."""
+    """Returns the messages with [offset_us] added to every Frame.pts_us, CameraPose.t_us and IMU reading's time."""
     shifted = []
     for msg in messages:
         if isinstance(msg, Frame):
             msg = replace(msg, pts_us=msg.pts_us + offset_us)
         elif isinstance(msg, CameraPose):
             msg = replace(msg, t_us=msg.t_us + offset_us)
+        elif isinstance(msg, ImuBatch):
+            msg = ImuBatch([replace(s, timestamp_ns=s.timestamp_ns + offset_us * 1000) for s in msg.samples])
         shifted.append(msg)
     return shifted
 
@@ -139,6 +156,30 @@ def _is_open(sock: socket.socket) -> bool:
         sock.setblocking(True)
 
 
+def _drain(sock: socket.socket) -> None:
+    """Reads and drops what the phone sends (clock pings, commands) until it closes the connection."""
+    try:
+        while sock.recv(65536):
+            pass
+    except OSError:
+        pass  # the connection was reset or closed
+
+
+def _close(sock: socket.socket, drain: threading.Thread | None) -> None:
+    """Closes the connection so the phone reads everything we sent, then sees the end.
+
+    Closing with unread bytes in the socket makes the system reset the connection, which can cut off
+    the end of what we sent. So this signals the end first and lets the drain read until the phone closes.
+    """
+    try:
+        sock.shutdown(socket.SHUT_WR)
+    except OSError:
+        pass  # already closed or reset
+    if drain is not None:
+        drain.join(timeout=_CLOSE_GRACE_S)
+    sock.close()
+
+
 def _log(message: str) -> None:
     print(message, flush=True)
 
@@ -157,10 +198,10 @@ def _adb_forward(port: int) -> bool:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("recording", type=Path, help="a .stream file made by convert_tum.py")
+    parser.add_argument("recording", type=Path, help="a .stream file made by one of the convert_*.py tools")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--speed", type=float, default=1.0, help="playback speed; 2.0 is twice as fast")
-    parser.add_argument("--loop", action="store_true", help="repeat the frames and poses until Ctrl-C")
+    parser.add_argument("--loop", action="store_true", help="repeat the frames, poses and IMU batches until Ctrl-C")
     parser.add_argument("--no-adb-forward", action="store_true", help="skip `adb forward`; the port is already reachable")
     args = parser.parse_args(argv)
     if args.speed <= 0:
@@ -180,10 +221,13 @@ def main(argv: list[str]) -> int:
         return 1
 
     sock = None
+    drain = None
     frames = 0
     start = time.monotonic()
     try:
         sock = connect_with_retry(args.port, _log)
+        drain = threading.Thread(target=_drain, args=(sock,), daemon=True)
+        drain.start()
         _log(f"Connected. Replaying {args.recording.name} at {args.speed:g}x{', looping' if args.loop else ''}.")
         start = time.monotonic()
         for offset, msg in entries:
@@ -202,7 +246,7 @@ def main(argv: list[str]) -> int:
             return 1
     finally:
         if sock is not None:
-            sock.close()
+            _close(sock, drain)
     _log(f"Sent {frames} frames in {time.monotonic() - start:.1f} s")
     return 0
 

@@ -1,5 +1,9 @@
 package com.example.reconstruction.settings
 
+import com.example.reconstruction.input.InputKind
+import com.example.reconstruction.tracking.TrackingMode
+import com.example.streamcore.StreamSettings
+
 /** Which hardware runs the depth model. */
 enum class Processor { AUTOMATIC, GPU, ACCELERATOR, CPU }
 
@@ -10,13 +14,23 @@ enum class RoomPreset(val voxelSizeM: Float, val maxDepthM: Float) {
     AUDITORIUM(0.04f, 12f),
 }
 
-/** What the person can change between captures. An override, when set, wins over the room preset. */
+/**
+ * What the person can change between captures. An override, when set, wins over the room preset.
+ * [stream] is how the glasses capture and encode, and [logging] says whether a run keeps its log files.
+ * [input] is what the phone listens to: the Mac's replay over USB, or the glasses over Bluetooth.
+ * [trackingMode] is what the phone's tracker tracks with: the camera only, its metric scale from the depth
+ * model (the default), or the camera and the IMU.
+ */
 data class ReconSettings(
     val roomSize: RoomPreset = RoomPreset.CLASSROOM,
     val voxelOverrideM: Float? = null,
     val depthRangeOverrideM: Float? = null,
     val processor: Processor = Processor.AUTOMATIC,
     val saveEachModel: Boolean = true,
+    val stream: StreamSettings = StreamSettings(),
+    val logging: Boolean = false,
+    val input: InputKind = InputKind.MAC,
+    val trackingMode: TrackingMode = TrackingMode.CAMERA,
 ) {
     val voxelSizeM: Float get() = voxelOverrideM ?: roomSize.voxelSizeM
 

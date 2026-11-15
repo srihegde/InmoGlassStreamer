@@ -26,6 +26,9 @@ if(ANDROID)
     add_library(recon SHARED jni_bridge.cpp)
     target_compile_options(recon PRIVATE -Wall -Wextra)
     target_link_libraries(recon recon_core log)
+
+    # liborbslam3_jni.so: ORB-SLAM3 (GPL-3.0) behind com.example.reconstruction.tracking.NativeSlam.
+    add_subdirectory(slam)
 endif()
 
 if(RECON_BUILD_TESTS)

@@ -2,6 +2,7 @@ package com.example.reconstruction.capture
 
 import android.util.Log
 import com.example.reconstruction.align.Undistorter
+import com.example.reconstruction.calibration.Calibration
 import com.example.reconstruction.depth.DEFAULT_FRAMING
 import com.example.reconstruction.depth.DepthInput
 import com.example.reconstruction.depth.DepthModel
@@ -17,10 +18,16 @@ import com.example.reconstruction.fusion.NativeFusion
 import com.example.reconstruction.fusion.blocksOneAtATime
 import com.example.reconstruction.geometry.Pose
 import com.example.reconstruction.geometry.Vec3
+import com.example.reconstruction.input.Downlink
 import com.example.reconstruction.input.InputInfo
 import com.example.reconstruction.input.InputListener
 import com.example.reconstruction.input.InputStatus
+import com.example.reconstruction.input.PoseSource
 import com.example.reconstruction.input.StreamSession
+import com.example.reconstruction.link.ClockSample
+import com.example.reconstruction.link.GlassesLink
+import com.example.reconstruction.logging.CaptureLogging
+import com.example.reconstruction.logging.Stage
 import com.example.reconstruction.pipeline.DepthStage
 import com.example.reconstruction.pipeline.FusedKeyframe
 import com.example.reconstruction.pipeline.Keyframe
@@ -31,11 +38,21 @@ import com.example.reconstruction.pipeline.ReconstructionPipeline
 import com.example.reconstruction.pipeline.Sharpness
 import com.example.reconstruction.pose.PoseBuffer
 import com.example.reconstruction.pose.PoseLookup
+import com.example.reconstruction.session.GlassesSession
 import com.example.reconstruction.session.Phase
 import com.example.reconstruction.session.SessionController
 import com.example.reconstruction.session.SessionState
 import com.example.reconstruction.session.TrackingMonitor
 import com.example.reconstruction.settings.ReconSettings
+import com.example.reconstruction.tracking.DepthScaleHold
+import com.example.reconstruction.tracking.FusionGate
+import com.example.reconstruction.tracking.MapMerge
+import com.example.reconstruction.tracking.MapScale
+import com.example.reconstruction.tracking.TrackResult
+import com.example.reconstruction.tracking.Tracker
+import com.example.reconstruction.tracking.TrackerCounts
+import com.example.reconstruction.tracking.TrackingMode
+import com.example.reconstruction.tracking.TrackingPipeline
 import com.example.reconstruction.video.DecodedFrame
 import com.example.reconstruction.video.FrameSink
 import com.example.reconstruction.viewer.PointSnapshot
@@ -47,6 +64,7 @@ import java.io.Closeable
 import java.io.File
 import java.io.IOException
 import java.time.LocalDateTime
+import java.time.OffsetDateTime
 import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
 import java.util.concurrent.Executor
@@ -79,6 +97,46 @@ import kotlin.concurrent.thread
  * or when a keyframe runs out of memory; either way Stop still saves it. Keyframes that keep failing
  * are reported to [controller] until one works.
  *
+ * The glasses' capture follows the phase through [glasses]: Start sends StartCapture with a new run ID,
+ * Pause, Resume and Stop theirs, and going back to READY stops the run too. A CaptureStatus ERROR before
+ * the run ever captured means the glasses' camera didn't start: [controller] goes back to READY with
+ * the reason. One after the run has captured means the camera stopped: [controller] pauses, keeping the
+ * model, and Resume starts the glasses again on the same run. [link] carries the connection's pings,
+ * link figures and clock offset. [nanoClock] is the phone's elapsedRealtimeNanos. [calibrationAvailable]
+ * says whether the phone has a calibration for the glasses with a device ID, at the chosen stream
+ * resolution (see [StreamSession]).
+ *
+ * When the connection's poses come from the phone's tracker ([PoseSource.TRACKER]), Start plans its
+ * tracking with [CaptureTracking]: the calibration (the stream's own for a replay, otherwise
+ * [findCalibration]'s for the glasses at the configured stream resolution) and the frame rate. The depth
+ * path takes its intrinsics from the calibration (keyframes are undistorted once, as above), and
+ * [trackerFactory] opens a tracker for it off the main thread, for a [TrackingPipeline] that gets every
+ * decoded frame (raw, never undistorted) and the IMU, also while paused. Its poses go into the capture's
+ * own poses only while its [FusionGate] is open, and a frame is considered for a keyframe once the
+ * tracker has posed it. The gate goes to [controller] for the banners, every result to [onTrackResult],
+ * and once it tracks, the tracker's up direction replaces the stream's for the view and the saved model.
+ * A tracker that can't open, or a Start with no calibration to track with (or one the depth path can't
+ * use), sends [controller] back to READY with the reason; with autostart, autostarting then stops. Stop
+ * and New capture close the tracker, off the main thread. Stream poses ([PoseSource.STREAM_POSES]) work
+ * as in project 1.
+ *
+ * The tracker tracks as Settings' Tracking says ([ReconSettings.trackingMode]). With the camera only
+ * (camera-only amendment, 2026-11-02) the map's metric scale comes from the depth model: keyframes are
+ * chosen from the frames the tracker kept ([CaptureTracking.Run.trackAt]), with their tracked map points,
+ * and the pipeline's [DepthScaleHold] measures the map's [MapScale] on them, keeping them back until it
+ * has settled and then fusing them at scaled poses. Meanwhile the gate stays WAITING_INIT and
+ * [controller] hears that the scale is being measured, for the banner. [alignmentFactory]'s scale
+ * alignment isn't used then: the poses take their scale from the same depth.
+ *
+ * After tracking is lost and the tracker goes on in a new map, fusion stays paused until ORB-SLAM3 merges
+ * that map into the model's (amendment addendum, 2026-11-13; see TrackingPolicy): then it resumes in the
+ * model's frame and scale. Each merge and resume goes into the run log.
+ *
+ * With Logging on in [settings], each capture is a run whose log [logging] writes: the stream, the phone's
+ * timing for each frame, the link, clock, poses, model updates and events (see [CaptureLogging]). A
+ * record-only capture ([SessionState.recordOnly]) starts the glasses' capture and the log, and nothing
+ * else: no tracker, depth, fusion or model. When the log stops for lack of space [tick] tells [controller].
+ *
  * The [InputListener] calls may come from any thread. [newSession] is called on the input's thread;
  * [tick] and [onPhaseChanged] on the main thread, the only thread that touches [controller]: calls to
  * it from other threads go through [mainThread]. Call [close] when done, off the main thread: it waits
@@ -101,6 +159,12 @@ class CaptureCoordinator(
     private val memoryBudgetBytes: Long = ReconSettings.MEMORY_BUDGET_BYTES,
     private val saverFactory: (File) -> ModelSaver = ::ModelSaver,
     private val pointBudget: Int = PointCloudModel.pointBudget(Runtime.getRuntime().maxMemory()),
+    private val nanoClock: () -> Long = System::nanoTime,
+    private val calibrationAvailable: (deviceId: String, streamSize: Pair<Int, Int>?) -> Boolean = { _, _ -> false },
+    private val trackerFactory: (calibration: Calibration, fps: Int, mode: TrackingMode) -> Tracker = { _, _, _ -> throw IllegalStateException("No tracker") },
+    private val findCalibration: (deviceId: String, width: Int, height: Int) -> Calibration? = { _, _, _ -> null },
+    private val onTrackResult: (ptsUs: Long, result: TrackResult) -> Unit = { _, _ -> },
+    private val logging: CaptureLogging = CaptureLogging({ null }, nanoClock, OffsetDateTime::now, appVersion),
 ) : InputListener, Closeable {
 
     /** How saving the model has got to, for the Done screen. */
@@ -146,13 +210,41 @@ class CaptureCoordinator(
     /** The current capture's pipeline; null in READY, or if the capture started without a depth model. */
     val pipeline: ReconstructionPipeline? get() = capture?.pipeline
 
+    /** The current capture's tracking, once its tracker has opened and until Stop; null without one. */
+    val tracking: TrackingPipeline? get() = capture?.tracking?.pipeline
+
+    /** What the current capture's tracking has left out so far (see [TrackerCounts]); null without a tracker. */
+    val trackerCounts: TrackerCounts? get() = capture?.tracking?.counts
+
+    /** What goes down to the glasses, and the run that is active. */
+    val glasses = GlassesSession(nanoClock)
+
+    /** The connection's pings, link figures and clock offset. */
+    val link = GlassesLink(glasses, nanoClock, onSnapshot = { GlassesLink.logSnapshot(it); logging.onLinkSnapshot(it) })
+
+    /** The connected glasses' device ID; null without a connection or before their DeviceInfo. */
+    val deviceId: String? get() = session?.takeIf { it.status != InputStatus.DISCONNECTED }?.deviceId
+
+    /** Where the current connection's poses come from. */
+    val poseSource: PoseSource get() = session?.takeIf { it.status != InputStatus.DISCONNECTED }?.poseSource ?: PoseSource.NONE
+
     @Volatile private var session: StreamSession? = null
     @Volatile private var capture: Capture? = null
     @Volatile private var processingFrames = false
     @Volatile private var awaitingAutostart = autostart
 
+    /** Set for good once a tracker failed to start with autostart, which would only fail again. */
+    @Volatile private var autostartStopped = false
+
     /** Closes discarded captures, one after another, off the main thread. */
     private val teardown = Executors.newSingleThreadExecutor { Thread(it, "capture-teardown") }
+
+    /** The phone's tracker, for captures whose poses come from it. */
+    private val trackers = CaptureTracking(
+        trackerFactory, findCalibration, nanoClock,
+        onTrackResult = { pts, r -> onTrackResult(pts, r); logging.onTrackResult(pts, r) },
+        stage = logging::stage,
+    )
 
     // Guarded by lock, which is held while the scene is sent so scenes arrive in order.
     private val lock = Any()
@@ -174,7 +266,8 @@ class CaptureCoordinator(
      */
     fun newSession(
         decoderFactory: (StreamMessage.Config, StreamMessage.CodecConfig, (DecodedFrame) -> Unit) -> FrameSink,
-    ): StreamSession = StreamSession(this, decoderFactory, clock).also { session = it }
+    ): StreamSession =
+        StreamSession(this, decoderFactory, clock, nanoClock, calibrationAvailable, glasses::onPong).also { session = it }
 
     /** Passes the input's status to [controller] and the listener; call it regularly so "no poses" can time out. */
     fun tick() {
@@ -182,35 +275,95 @@ class CaptureCoordinator(
         val status = current?.status ?: InputStatus.DISCONNECTED
         controller.inputChanged(status)
         listener.onInputStatus(status, current?.noPosesForMs ?: 0L)
+        if (logging.stoppedForStorage) controller.loggingStopped()
     }
 
     /**
-     * Call with every state the controller reports. Start makes a new capture; Stop lets it finish
-     * the keyframe in progress (with [autostart], every waiting keyframe) and keeps its model; going
-     * back to READY (New capture) discards the model and clears the path.
+     * Call with every state the controller reports. Start makes a new capture (none for record only)
+     * and starts its log; Stop lets it finish the keyframe in progress (with [autostart], every waiting
+     * keyframe) and keeps its model, and the log ends once they are in; going back to READY (New capture)
+     * discards the model, ends the log if it hasn't, and clears the path.
      */
     fun onPhaseChanged(state: SessionState) {
         synchronized(lock) {
             if (state.phase != phase) {
                 val previous = phase
                 phase = state.phase
+                // A new run's log starts below, so its first phase is logged there.
+                logging.event(CaptureLogging.PHASE, phase.name)
                 when (phase) {
                     Phase.READY -> {
+                        // Back from a capture whose camera didn't start; after Stop the run is already over.
+                        glasses.stop()
+                        finishLog(capture = capture)
                         discardCapture()
                         pathFloats = 0
                         path = FloatArray(0)
                         lastPathPoint = null
                         currentPose = null
                     }
-                    Phase.CAPTURING -> if (previous == Phase.READY) startCapture()
-                    Phase.DONE -> finishCapture(state)
-                    Phase.PAUSED -> Unit
+                    Phase.CAPTURING -> if (previous == Phase.READY) {
+                        val runId = GlassesSession.newRunId(wallClock())
+                        val s = settings()
+                        // The log opens before StartCapture goes out, so the glasses' first answers are in it,
+                        // and it names the tracker's calibration, which is looked up first.
+                        val tracked = !state.recordOnly && poseSource == PoseSource.TRACKER
+                        val plan = if (tracked) trackers.plan(session, s) else null
+                        if (tracked && plan == null) {
+                            // Nothing to track with: the glasses aren't started, and Start fails with the reason.
+                            trackingCantStart(trackers.noPlanReason(session, s))
+                        } else {
+                            logging.start(runId, s, state.recordOnly, plan?.calibration, session?.streamCalibration != null)
+                            logging.event(CaptureLogging.PHASE, phase.name)
+                            glasses.start(runId, s.stream)
+                            if (!state.recordOnly) startCapture(s, plan)
+                        }
+                    } else {
+                        glasses.resume()
+                    }
+                    Phase.DONE -> {
+                        glasses.stop()
+                        finishCapture(state)
+                    }
+                    Phase.PAUSED -> glasses.pause()
                 }
                 publishScene()
             }
             processingFrames = state.processingFrames
-            awaitingAutostart = autostart && phase == Phase.READY
+            awaitingAutostart = autostart && phase == Phase.READY && !autostartStopped
         }
+    }
+
+    /**
+     * Ends the run being logged (only run [runId], if given) with the link's last part period and the
+     * clock offset, [capture]'s tracker (its counts, mode and map scale) and its keyframes fused and skipped.
+     */
+    private fun finishLog(runId: String? = null, capture: Capture? = null) {
+        if (logging.isLogging(runId)) link.snapshotNow()
+        val t = capture?.tracking
+        // After Stop the pipeline is idle and nothing is pending; when the log ends otherwise (New capture,
+        // closing), the keyframes still waiting, in progress or held will never be fused either.
+        val keyframes = capture?.pipeline?.let { CaptureLogging.KeyframeCounts(it.fusedCount, it.skippedCount + it.pendingCount) }
+        logging.finish(link.clockOffset, runId, t?.counts, capture?.trackingMode, capture?.mapScale, keyframes)
+    }
+
+    /**
+     * Start with the phone's tracker can't go on, for [reason]: [controller] goes back to READY with it.
+     * With autostart, that stops autostarting, which would only fail again.
+     */
+    private fun trackingCantStart(reason: String) {
+        Log.w(TAG, "Tracking can't start: $reason")
+        logging.event(CaptureLogging.TRACKER_FAILED, reason)
+        stopAutostart()
+        mainThread.execute { controller.trackerFailed(reason) }
+    }
+
+    /** After a tracker failed to start, autostart stops for good: it would only fail again, in a loop. */
+    private fun stopAutostart() {
+        if (!autostart || autostartStopped) return
+        autostartStopped = true
+        awaitingAutostart = false
+        Log.w(TAG, "Autostart stops: the tracker failed to start")
     }
 
     /**
@@ -218,9 +371,19 @@ class CaptureCoordinator(
      * no deadline: once it returns, nothing uses the depth model. Don't call it on the main thread.
      */
     override fun close() {
-        if (teardown.isShutdown) return
-        synchronized(lock) { discardCapture() }
-        teardown.shutdown()
+        val last = synchronized(lock) {
+            if (teardown.isShutdown) return
+            val last = capture
+            discardCapture()
+            // Under lock: a Start after this finds it shut down and makes no capture (see startCapture),
+            // so nothing more can reach the tracker thread, which [trackers] shuts down below.
+            teardown.shutdown()
+            last
+        }
+        finishLog(capture = last)
+        link.close()
+        trackers.close()
+        logging.close()
         try {
             while (!teardown.awaitTermination(CLOSE_WARNING_S, TimeUnit.SECONDS)) {
                 Log.w(TAG, "Still waiting for a capture's keyframe in progress")
@@ -230,10 +393,60 @@ class CaptureCoordinator(
         }
     }
 
-    /** A new connection starts with no poses; the path and the model carry on. */
-    override fun onConnected() = poses.clear()
+    /** A new connection starts with no poses, and its frame rate is measured afresh; the path and the model carry on. */
+    override fun onConnected(connection: String) {
+        poses.clear()
+        trackers.onConnected()
+        logging.onConnected(connection)
+    }
 
-    override fun onDisconnected() = Unit
+    override fun onDisconnected(reason: String) = logging.onDisconnected(reason)
+
+    override fun onDecoderError(reason: String) = logging.event(CaptureLogging.DECODER_ERROR, reason)
+
+    /** The connection's downlink goes to [glasses] through [link], which resends an active run and starts the pings. */
+    override fun onDownlinkOpened(downlink: Downlink) = link.onDownlinkOpened(downlink)
+
+    override fun onDownlinkClosed(downlink: Downlink) = link.onDownlinkClosed(downlink)
+
+    override fun onRawMessage(m: StreamMessage, phoneRecvNs: Long) {
+        link.onUplink(m)
+        logging.onRawMessage(m, phoneRecvNs)
+    }
+
+    override fun onDeviceInfo(info: StreamMessage.DeviceInfo) {
+        Log.i(TAG, "DeviceInfo: ${info.json}")
+    }
+
+    override fun onClockSample(s: ClockSample) {
+        link.onClockSample(s)
+        logging.onClockSample(s)
+    }
+
+    /**
+     * An ERROR before the run ever captured sends the controller back to READY with the reason; one
+     * after it has captured pauses the capture, with the reason.
+     */
+    override fun onCaptureStatus(s: StreamMessage.CaptureStatus) {
+        Log.i(TAG, "Glasses capture ${s.runId}: ${s.state}${if (s.message.isEmpty()) "" else " (${s.message})"}")
+        logging.event(CaptureLogging.CAPTURE_STATUS, "${s.state} ${s.runId} ${s.message}".trimEnd())
+        when (glasses.onCaptureStatus(s)) {
+            GlassesSession.CameraFailure.NONE -> Unit
+            GlassesSession.CameraFailure.BEFORE_CAPTURING ->
+                mainThread.execute { if (glasses.activeRunId == s.runId) controller.startFailed(s.message) }
+            GlassesSession.CameraFailure.AFTER_CAPTURING ->
+                mainThread.execute { if (glasses.activeRunId == s.runId) controller.cameraStopped(s.message) }
+        }
+    }
+
+    override fun onCalibrationInfo(c: StreamMessage.CalibrationInfo) {
+        Log.i(TAG, "The stream brings a calibration (${c.json.length} characters)")
+    }
+
+    /** On the input's thread: to the capture's tracker, if it has one running. */
+    override fun onImu(batch: StreamMessage.ImuBatch) {
+        capture?.tracking?.onImu(batch)
+    }
 
     override fun onInfo(info: InputInfo) {
         synchronized(lock) {
@@ -242,7 +455,8 @@ class CaptureCoordinator(
             // ones until then.
             info.intrinsics?.let { intrinsics = it }
             info.session?.let {
-                worldUp = Vec3(it.upX.toDouble(), it.upY.toDouble(), it.upZ.toDouble()).normalized()
+                // Once the capture's tracker has told the world's up direction, it is the one that counts.
+                if (capture?.trackerWorldUp == null) worldUp = Vec3(it.upX.toDouble(), it.upY.toDouble(), it.upZ.toDouble()).normalized()
                 source = it.description
             }
             publishScene()
@@ -252,46 +466,80 @@ class CaptureCoordinator(
     override fun onPose(pose: StreamMessage.CameraPose) {
         poses.add(pose)
         if (pose.tracking != Tracking.GOOD) return
-        synchronized(lock) {
-            if (phase != Phase.CAPTURING) return
-            val p = Pose.from(pose)
-            currentPose = p
-            addToPath(p.position)
-            publishScene()
-        }
+        synchronized(lock) { showPose(Pose.from(pose)) }
     }
 
-    /** On the decoder's thread, which also runs the codec: anything slow is left to the pipeline. */
+    /**
+     * On the decoder's thread, which also runs the codec: anything slow is left to the pipelines. The
+     * capture's tracker, if it has one running, gets every frame, even while paused (a gap of over a
+     * second would make ORB-SLAM3 start a new map); keyframes are only taken while capturing. With
+     * autostart, a tracker-capable input that is ready starts the capture at its first frame; a replay
+     * with its own calibration a few frames in, once its frame rate is known.
+     */
     override fun onFrame(frame: DecodedFrame) {
+        logging.stage(frame.presentationTimeUs, Stage.DECODED)
         listener.onInsetFrame(frame.image)
+        trackers.onFrameDecoded(frame.presentationTimeUs)
         val current = capture
+        val tracked = current?.tracking?.track(frame) == true
         if (processingFrames && current != null) {
-            current.consider(frame)
-        } else if (awaitingAutostart && depthModel() != null && intrinsics != null &&
-            poses.poseAt(frame.presentationTimeUs) is PoseLookup.Found
-        ) {
+            current.consider(frame, tracked)
+        } else if (awaitingAutostart && depthModel() != null && (posedForAutostart(frame) || trackerReady())) {
             mainThread.execute { controller.firstPosedFrame() }
         }
     }
 
+    private fun posedForAutostart(frame: DecodedFrame) =
+        intrinsics != null && poses.poseAt(frame.presentationTimeUs) is PoseLookup.Found
+
     /**
-     * Holding lock. Without a depth model or intrinsics there is nothing to fuse with, and no capture;
-     * nor after [close], when a start can still arrive from work already posted to the main thread.
+     * A ready tracker-capable input; a replay with its own calibration also once its frame rate is known
+     * (or can't be measured, see [CaptureTracking.frameRateSettled]).
      */
-    private fun startCapture() {
+    private fun trackerReady(): Boolean {
+        val s = session ?: return false
+        if (s.poseSource != PoseSource.TRACKER || s.status != InputStatus.READY) return false
+        return s.streamCalibration == null || trackers.frameRateSettled()
+    }
+
+    /**
+     * Holding lock: a capture with settings [s] and, with the phone's tracker, its [plan]. Without a
+     * depth model or intrinsics there is nothing to fuse with, and no capture; nor after [close], when a
+     * start can still arrive from work already posted to the main thread. With the phone's tracker, the
+     * intrinsics come from the plan's calibration; one the depth path can't use fails the Start.
+     */
+    private fun startCapture(s: ReconSettings, plan: CaptureTracking.Plan?) {
         val depth = depthModel()
-        val k = intrinsics
+        val tracked = poseSource == PoseSource.TRACKER
+        val calibration = plan?.calibration
+        val k = if (tracked) calibration?.let(trackers::depthIntrinsics) else intrinsics
         if (teardown.isShutdown) {
             Log.w(TAG, "Started after close; nothing will be fused")
+        } else if (tracked && calibration != null && k == null) {
+            trackingCantStart("the depth path can't use the calibration's ${calibration.distortionModel} distortion")
         } else if (depth == null || k == null) {
-            Log.w(TAG, "Started without ${if (depth == null) "a depth model" else "camera intrinsics"}; nothing will be fused")
+            val missing = when {
+                depth == null -> "a depth model"
+                tracked && calibration == null -> "a calibration for the tracker"
+                tracked -> "intrinsics the depth path can use"
+                else -> "camera intrinsics"
+            }
+            Log.w(TAG, "Started without $missing; nothing will be fused")
         } else {
-            val s = settings()
-            capture = Capture(
+            val c = Capture(
                 depth, k, s,
                 FusionSettings(s.voxelSizeM, ReconSettings.MIN_DEPTH_M, s.maxDepthM, memoryBudgetBytes),
-                InputAtStart(source, worldUp, config?.width ?: 0, config?.height ?: 0),
+                // A tracked capture's intrinsics are the calibration's, at its size; the glasses send their
+                // Config only once they capture.
+                InputAtStart(source, worldUp, calibration?.width ?: config?.width ?: 0, calibration?.height ?: config?.height ?: 0),
+                plan, link.clockOffset.offsetNs ?: 0L,
             )
+            capture = c
+            if (plan != null) {
+                // The view draws the camera with them; the glasses send no intrinsics of their own.
+                intrinsics = k
+                mainThread.execute { if (capture === c) controller.fusionGateChanged(FusionGate.WAITING_INIT) }
+            }
             Log.i(TAG, "Capture started; the model may hold up to $pointBudget points")
         }
         listener.onStats(0, 0)
@@ -300,10 +548,17 @@ class CaptureCoordinator(
     /**
      * Holding lock. The model stays until New capture; the wait for the pipeline, and the saving, happen
      * off the main thread. Intake stops now, so a keyframe still being chosen on the decoder's thread
-     * can't be fused after Stop and change the model that is saved.
+     * can't be fused after Stop and change the model that is saved. The run's log ends once the last
+     * keyframes are fused, or now without a capture.
      */
     private fun finishCapture(state: SessionState) {
-        val c = capture ?: return
+        val c = capture
+        if (c == null) {
+            finishLog()
+            return
+        }
+        val run = logging.lastRunName
+        c.tracking?.stop()
         c.pipeline.stopIntake()
         c.durationS = state.elapsedMs / 1000.0
         val autoSave = c.settings.saveEachModel
@@ -311,6 +566,8 @@ class CaptureCoordinator(
         thread(name = "capture-finish") {
             try {
                 if (autostart) c.pipeline.drain() else c.pipeline.finishCurrent()
+                // Camera-only: keyframes still held for a scale that never settled won't be fused.
+                c.pipeline.dropHeld()
                 Log.i(TAG, "Capture finished: ${c.pipeline.fusedCount} keyframes fused, ${c.pipeline.skippedCount} skipped")
                 c.finishDepthDump()
             } catch (e: Throwable) {
@@ -318,6 +575,8 @@ class CaptureCoordinator(
                 // an error escaping this thread would end the app and lose it.
                 Log.e(TAG, "Finishing the capture went wrong; the model is kept", e)
             }
+            // Only this capture's log, if it had one: a newer capture's may have started meanwhile.
+            run?.let { finishLog(it, c) }
             if (autoSave) saveAndReport(c) else setSaveState(c, SaveState.Unsaved)
         }
     }
@@ -362,10 +621,19 @@ class CaptureCoordinator(
     private fun discardCapture() {
         val old = capture ?: return
         capture = null
+        old.tracking?.stop()
         points = null
         pointCloud.clear()
         teardown.execute { old.close() }
         listener.onSaveState(SaveState.None)
+    }
+
+    /** Holding lock: while capturing, the camera in the view moves to [p] and the path follows it. */
+    private fun showPose(p: Pose) {
+        if (phase != Phase.CAPTURING) return
+        currentPose = p
+        addToPath(p.position)
+        publishScene()
     }
 
     /** Adds [position] if it is at least [PATH_STEP_M] from the last path point. Holding lock. */
@@ -402,7 +670,8 @@ class CaptureCoordinator(
 
     /**
      * One capture's reconstruction, from Start until New capture: its fusion volume, its pipeline and
-     * the keyframe selection feeding it. Results from a capture that has been discarded are ignored.
+     * the keyframe selection feeding it, and with a tracker [plan], its tracking (the clock offset at
+     * Start is [clockOffsetNs]). Results from a capture that has been discarded are ignored.
      */
     private inner class Capture(
         private val depth: DepthModel,
@@ -410,7 +679,19 @@ class CaptureCoordinator(
         val settings: ReconSettings,
         fusionSettings: FusionSettings,
         private val atStart: InputAtStart,
-    ) : PipelineListener, Closeable {
+        plan: CaptureTracking.Plan?,
+        clockOffsetNs: Long,
+    ) : PipelineListener, CaptureTracking.Listener, Closeable {
+
+        /** What the tracker tracks with; null with stream poses. */
+        val trackingMode: TrackingMode? = plan?.mode
+
+        /** Camera-only: the map the model is built in, and its depth scale. */
+        val mapScale: MapScale? = if (trackingMode == TrackingMode.CAMERA) MapScale(logging::onScaleSettled, logging::onCarryover) else null
+
+        /** The tracker's up direction, once it has tracked. */
+        @Volatile var trackerWorldUp: Vec3? = null
+            private set
 
         private val selector = KeyframeSelector()
         private val trackingMonitor = TrackingMonitor()
@@ -424,7 +705,10 @@ class CaptureCoordinator(
         val pipeline = try {
             ReconstructionPipeline(
                 depth, fusion, pinhole, DEFAULT_FRAMING,
-                queueAll = autostart, listener = this, alignment = alignmentFactory(pinhole),
+                queueAll = autostart, listener = this,
+                // Camera-only poses take their scale from the depth, so aligning the depth to them would be circular.
+                alignment = if (mapScale == null) alignmentFactory(pinhole) else null,
+                hold = mapScale?.let(::DepthScaleHold),
             )
         } catch (e: RuntimeException) {
             fusion.close()
@@ -452,17 +736,76 @@ class CaptureCoordinator(
         private var consecutiveFailures = 0
         private var pointBudgetReached = false
 
+        /**
+         * With the phone's tracker, this capture's tracking, whose tracker starts opening now; null with
+         * stream poses. Last, since it calls this capture back.
+         */
+        val tracking: CaptureTracking.Run? = plan?.let { trackers.start(it, clockOffsetNs, this, mapScale) }
+
+        /** Where frames' poses are looked up: the tracking's own, or the connection's poses from the stream. */
+        private val poseLookup: PoseBuffer get() = tracking?.poses ?: poses
+
         init {
             if (saveDepth) pipeline.depthTap = ::dumpDepth
+            pipeline.onStage = logging::onKeyframeStage
             // Motion is measured from the last keyframe actually fused. With autostart every candidate
             // will be, so consider() counts it as accepted straight away; otherwise a waiting
             // candidate may still be replaced, so it counts once the worker takes it.
             if (!autostart) pipeline.onAccepted = { selector.accepted(it.pose) }
         }
 
+        /**
+         * Decoder thread. With stream poses the frame is considered at once; with the tracker, once it
+         * has posed the frame, if it [tracked] it (see [CaptureTracking.Run.consider]).
+         */
+        fun consider(frame: DecodedFrame, tracked: Boolean) {
+            val t = tracking
+            if (t == null) considerPosed(frame) else t.consider(frame, tracked, ::considerPosed)
+        }
+
+        override fun onGate(gate: FusionGate, forGood: Boolean) {
+            logging.onFusionGate(gate)
+            if (forGood) logging.event(CaptureLogging.FUSION_STOPPED)
+            mainThread.execute { if (capture === this) controller.fusionGateChanged(gate, forGood) }
+        }
+
+        override fun onFirstTracked(worldUp: Vec3) {
+            synchronized(lock) {
+                if (capture !== this) return
+                trackerWorldUp = worldUp
+                this@CaptureCoordinator.worldUp = worldUp
+                publishScene()
+            }
+        }
+
+        override fun onScaleMeasuring(measuring: Boolean) {
+            logging.event(CaptureLogging.SCALE_MEASURING, measuring.toString())
+            mainThread.execute { if (capture === this) controller.scaleMeasuringChanged(measuring) }
+        }
+
+        override fun onMapMerged(merge: MapMerge) {
+            Log.i(TAG, "ORB-SLAM3 merged map ${merge.fromMapId} into map ${merge.intoMapId}")
+            logging.onMapMerged(merge)
+        }
+
+        override fun onFusionResumed(mapId: Int) {
+            Log.i(TAG, "ORB-SLAM3 merged the new map into the model's map, which goes on as map $mapId: fusion resumes")
+            logging.onFusionResumed(mapId)
+        }
+
+        override fun onPoseFused(pose: Pose) {
+            synchronized(lock) { if (capture === this) showPose(pose) }
+        }
+
+        override fun onOpenFailed(reason: String) {
+            logging.event(CaptureLogging.TRACKER_FAILED, reason)
+            stopAutostart()
+            mainThread.execute { if (capture === this) controller.trackerFailed(reason) }
+        }
+
         /** Decoder thread: tracking, then a cheap keyframe decision, then a copy of the frame for the worker. */
-        fun consider(frame: DecodedFrame) {
-            val lookup = poses.poseAt(frame.presentationTimeUs)
+        private fun considerPosed(frame: DecodedFrame) {
+            val lookup = poseLookup.poseAt(frame.presentationTimeUs)
             // A frame with no pose near it says nothing about tracking either way.
             if (lookup != PoseLookup.Missing) {
                 val lost = trackingMonitor.update(lookup is PoseLookup.TrackingLost, clock())
@@ -471,12 +814,15 @@ class CaptureCoordinator(
                     mainThread.execute { controller.trackingChanged(lost) }
                 }
             }
-            if (lookup !is PoseLookup.Found) return
+            // Camera-only: the frame as the tracker kept it, from before the scale settled too.
+            val track = if (mapScale != null) tracking?.trackAt(frame.presentationTimeUs) ?: return else null
+            val pose = track?.pose ?: (lookup as? PoseLookup.Found)?.pose ?: return
             val image = frame.image
-            if (!selector.consider(lookup.pose, Sharpness.of(image.y, image.width, image.height))) return
+            if (!selector.consider(pose, Sharpness.of(image.y, image.width, image.height))) return
             val keyframeImage = if (undistorter.active) undistorter.apply(image) else image.copy()
-            val keyframe = Keyframe(keyframeImage, frame.presentationTimeUs, lookup.pose)
+            val keyframe = Keyframe(keyframeImage, frame.presentationTimeUs, pose, track)
             if (autostart) selector.accepted(keyframe.pose)
+            logging.stage(keyframe.timestampUs, Stage.KEYFRAME)
             pipeline.submit(keyframe)
         }
 
@@ -491,7 +837,9 @@ class CaptureCoordinator(
                     r.keyframe.timestampUs, r.keyframe.pose.position, r.keyframe.pose.rotation,
                     r.scaleApplied, r.perKeyframeScale, r.timings,
                 )
+                val before = pointCloud.pointCount
                 pointCloud.apply(r.changedBlocks)
+                logging.onModelUpdate(r.keyframe.timestampUs, pointCloud.pointCount - before, pointCloud.pointCount)
             }
             // The copy for the view takes long on a large model, and pointCloud guards itself, so it is
             // made without holding lock; it is shown unless the capture was discarded meanwhile.
@@ -501,6 +849,7 @@ class CaptureCoordinator(
                 points = snapshot
                 publishScene()
             }
+            logging.stage(r.keyframe.timestampUs, Stage.SHOWN)
             listener.onStats(pipeline.fusedCount, snapshot.count)
             if (snapshot.count >= pointBudget && !pointBudgetReached) {
                 pointBudgetReached = true
@@ -516,6 +865,7 @@ class CaptureCoordinator(
 
         override fun onError(e: Throwable) {
             Log.w(TAG, "A keyframe failed", e)
+            logging.event(CaptureLogging.KEYFRAME_FAILED, e.message ?: e.javaClass.simpleName)
             if (++consecutiveFailures == FAILURES_TO_REPORT) {
                 mainThread.execute { if (capture === this) controller.keyframesFailing(true) }
             }
@@ -569,7 +919,7 @@ class CaptureCoordinator(
                 intrinsics = intrinsics,
                 imageWidth = atStart.imageWidth,
                 imageHeight = atStart.imageHeight,
-                worldUp = atStart.worldUp,
+                worldUp = trackerWorldUp ?: atStart.worldUp,
                 keyframes = keyframes.toList(),
                 skippedCandidates = pipeline.skippedCount,
                 points = 0,

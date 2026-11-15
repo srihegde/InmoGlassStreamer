@@ -118,6 +118,7 @@ class ReconstructionPipelineTest {
         assertEquals("simulated depth failure", recorder.errors.single().message)
         assertEquals(listOf(1), fusedXs())
         assertEquals(1, p.fusedCount)
+        assertEquals("chosen and never fused", 1, p.skippedCount)
     }
 
     @Test
@@ -143,7 +144,7 @@ class ReconstructionPipelineTest {
             assertEquals("out of memory counts as the memory budget", 1, recorder.budgetReports)
             assertTrue("it isn't a failed keyframe", recorder.errors.isEmpty())
             assertEquals(0, p.fusedCount)
-            assertEquals("the waiting keyframes are dropped", 2, p.skippedCount)
+            assertEquals("the one that ran out and the waiting ones are never fused", 3, p.skippedCount)
             assertFalse("and no more are taken", p.submit(keyframe(3)))
             assertEquals(1, depth.calls)
         } finally {
@@ -305,5 +306,170 @@ class ReconstructionPipelineTest {
 
     private companion object {
         const val SIZE = DepthPreprocessor.SIZE
+    }
+
+    @Test
+    fun aHoldDecidesWhenAndAtWhichPoseKeyframesAreFused() {
+        // Holds every keyframe until the third, then releases them all, moved 10 m along y; drops none.
+        val held = mutableListOf<FusionHold.Ready>()
+        val hold = object : FusionHold {
+            override fun afterDepth(ready: FusionHold.Ready): FusionHold.Release {
+                held += ready
+                if (held.size < 3) return FusionHold.Release(emptyList())
+                val out = held.map { r ->
+                    val k = r.keyframe
+                    FusionHold.Ready(Keyframe(k.frame, k.timestampUs, Pose(k.pose.position + Vec3(0.0, 10.0, 0.0), k.pose.rotation)), r.input, r.metricDepth, r.depthMs)
+                }
+                held.clear()
+                return FusionHold.Release(out, dropped = 1)
+            }
+        }
+        val stages = Collections.synchronizedList(mutableListOf<Pair<Long, KeyframeStage>>())
+        val p = ReconstructionPipeline(depth, fusion, intrinsics, Framing.PAD, queueAll = true, listener = recorder, hold = hold).also { pipelines += it }
+        p.onStage = { k, stage -> stages += k.timestampUs to stage }
+        for (i in 0 until 2) p.submit(keyframe(i))
+        p.drain()
+        assertEquals("held: depth only", 0, fusion.poses.size)
+        assertEquals(List(2) { KeyframeStage.DEPTH_DONE }, stages.map { it.second })
+
+        p.submit(keyframe(2))
+        p.drain()
+        assertEquals(listOf(0, 1, 2), fusedXs())
+        assertTrue(fusion.poses.all { it.position.y == 10.0 })
+        assertEquals(listOf(0L, 33_333L, 66_666L), recorder.fused.map { it.keyframe.timestampUs })
+        assertEquals(3, p.fusedCount)
+        assertEquals("what the hold dropped", 1, p.skippedCount)
+        // Each keyframe's stages stay in order: depth when it was measured, the rest when it was fused.
+        for (i in 0 until 3) {
+            assertEquals(KeyframeStage.values().toList(), stages.filter { it.first == i * 33_333L }.map { it.second })
+        }
+    }
+
+    /** Holds every keyframe until the third, then releases all three; [dropHeld] forgets what it holds. */
+    private class HoldThree : FusionHold {
+        val kept = mutableListOf<FusionHold.Ready>()
+
+        override val held: Int get() = kept.size
+
+        override fun afterDepth(ready: FusionHold.Ready): FusionHold.Release {
+            kept += ready
+            if (kept.size < 3) return FusionHold.Release(emptyList())
+            return FusionHold.Release(kept.toList()).also { kept.clear() }
+        }
+
+        override fun dropHeld(): Int = kept.size.also { kept.clear() }
+    }
+
+    @Test
+    fun aReleasedBatchGoesOnPastAKeyframeThatFails() {
+        val p = ReconstructionPipeline(depth, fusion, intrinsics, Framing.PAD, queueAll = true, listener = recorder, hold = HoldThree()).also { pipelines += it }
+        p.depthTap = { k, _, _, _ -> if (k.timestampUs == 33_333L) throw IllegalStateException("simulated fusion failure") }
+        for (i in 0 until 3) p.submit(keyframe(i))
+        p.drain()
+        assertEquals("the failing keyframe alone is lost", listOf(0, 2), fusedXs())
+        assertEquals("simulated fusion failure", recorder.errors.single().message)
+        assertEquals(2, p.fusedCount)
+        assertEquals("chosen and never fused", 1, p.skippedCount)
+    }
+
+    @Test
+    fun aBatchCutShortByClosingCountsTheRestAsSkipped() {
+        val p = ReconstructionPipeline(depth, fusion, intrinsics, Framing.PAD, queueAll = true, listener = recorder, hold = HoldThree())
+        val inFirst = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        p.depthTap = { k, _, _, _ ->
+            if (k.timestampUs == 0L) {
+                inFirst.countDown()
+                assertTrue(release.await(5, TimeUnit.SECONDS))
+            }
+        }
+        for (i in 0 until 3) p.submit(keyframe(i))
+        assertTrue(inFirst.await(5, TimeUnit.SECONDS))
+        val closing = thread { p.close() }
+        // close() marks the pipeline closed, then waits for the worker.
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (closing.state != Thread.State.WAITING) {
+            assertTrue("close never waited for the worker", System.nanoTime() < deadline)
+            Thread.sleep(1)
+        }
+        release.countDown()
+        closing.join(5_000)
+        assertEquals(1, p.fusedCount)
+        assertEquals("the two after it", 2, p.skippedCount)
+    }
+
+    @Test
+    fun aBatchCutShortByRunningOutOfMemoryCountsItAndTheRestAsSkipped() {
+        val p = ReconstructionPipeline(depth, fusion, intrinsics, Framing.PAD, queueAll = true, listener = recorder, hold = HoldThree()).also { pipelines += it }
+        p.depthTap = { k, _, _, _ -> if (k.timestampUs == 33_333L) throw OutOfMemoryError("simulated") }
+        for (i in 0 until 3) p.submit(keyframe(i))
+        p.drain()
+        assertEquals(listOf(0), fusedXs())
+        assertEquals(1, recorder.budgetReports)
+        assertEquals("the one that ran out and the one after it", 2, p.skippedCount)
+        assertEquals(0, p.pendingCount)
+    }
+
+    @Test
+    fun keyframesStillHeldWhenTheCaptureEndsCountAsSkipped() {
+        val p = ReconstructionPipeline(depth, fusion, intrinsics, Framing.PAD, queueAll = true, listener = recorder, hold = HoldThree()).also { pipelines += it }
+        for (i in 0 until 5) p.submit(keyframe(i))
+        p.drain()
+        assertEquals("two held", 2, p.pendingCount)
+        p.dropHeld()
+        assertEquals("not before intake has stopped", 0, p.skippedCount)
+        p.stopIntake()
+        p.drain()
+        p.dropHeld()
+        assertEquals(3, p.fusedCount)
+        assertEquals("the two held", 2, p.skippedCount)
+        p.dropHeld()
+        assertEquals("counted once", 2, p.skippedCount)
+    }
+
+    @Test
+    fun pendingCountsAReleasedBatchUntilEachOfItsKeyframesIsFused() {
+        val p = ReconstructionPipeline(depth, fusion, intrinsics, Framing.PAD, queueAll = true, listener = recorder, hold = HoldThree()).also { pipelines += it }
+        val inSecond = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        p.depthTap = { k, _, _, _ ->
+            if (k.timestampUs == 33_333L) {
+                inSecond.countDown()
+                assertTrue(release.await(5, TimeUnit.SECONDS))
+            }
+        }
+        for (i in 0 until 4) p.submit(keyframe(i))
+        assertTrue(inSecond.await(5, TimeUnit.SECONDS))
+        // Keyframe 0 is fused, 1 is being fused, 2 waits its turn in the batch, 3 waits to be taken.
+        assertEquals(1, p.fusedCount)
+        assertEquals(0, p.skippedCount)
+        assertEquals("every keyframe once", 3, p.pendingCount)
+        release.countDown()
+        p.drain()
+        assertEquals(3, p.fusedCount)
+        assertEquals("keyframe 3, held", 1, p.pendingCount)
+        assertEquals(4, p.fusedCount + p.skippedCount + p.pendingCount)
+    }
+
+    @Test
+    fun runningOutOfMemoryInTheListenerSkipsTheRestOfTheBatch() {
+        val listener = object : PipelineListener {
+            var calls = 0
+            val budget = CountDownLatch(1)
+            override fun onKeyframeFused(r: FusedKeyframe) {
+                if (++calls == 2) throw OutOfMemoryError("simulated, while showing the model")
+            }
+            override fun onBudgetReached() = budget.countDown()
+            override fun onError(e: Throwable) = throw AssertionError("not a failed keyframe", e)
+        }
+        val p = ReconstructionPipeline(depth, fusion, intrinsics, Framing.PAD, queueAll = true, listener = listener, hold = HoldThree()).also { pipelines += it }
+        for (i in 0 until 3) p.submit(keyframe(i))
+        p.drain()
+        assertTrue(listener.budget.await(5, TimeUnit.SECONDS))
+        assertEquals("the second is fused; the third isn't tried", listOf(0, 1), fusedXs())
+        assertEquals(2, p.fusedCount)
+        assertEquals(1, p.skippedCount)
+        assertEquals(0, p.pendingCount)
+        assertFalse("and no more are taken", p.submit(keyframe(3)))
     }
 }

@@ -12,12 +12,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * H.264 encoder for raw YUV frames: [I420Frame]s handed to [encode] come out through [Listener] as
- * encoded frames.
+ * encoded frames. [settings] set the frame rate, bitrate and keyframe interval; the picture's size
+ * is [width] and [height], so the size in [settings] is not used here.
  */
 class H264Encoder(
     val width: Int,
     val height: Int,
     private val listener: Listener,
+    private val settings: StreamSettings = DEFAULT_SETTINGS,
 ) {
 
     init {
@@ -33,6 +35,9 @@ class H264Encoder(
         fun onFrame(isKeyframe: Boolean, presentationTimeUs: Long, data: ByteArray)
 
         fun onError(error: Exception)
+
+        /** A frame has just entered the codec, on the encoder thread. For timing; optional. */
+        fun onFrameQueued(presentationTimeUs: Long) = Unit
     }
 
     private class WaitingFrame(val frame: I420Frame, val presentationTimeUs: Long)
@@ -131,9 +136,9 @@ class H264Encoder(
             ?: BufferLayout.IMAGE
         return MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, bufferLayout.colorFormat)
-            setInteger(MediaFormat.KEY_BIT_RATE, StreamProtocol.BIT_RATE)
-            setInteger(MediaFormat.KEY_FRAME_RATE, StreamProtocol.FRAME_RATE)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, StreamProtocol.KEYFRAME_INTERVAL_SECONDS)
+            setInteger(MediaFormat.KEY_BIT_RATE, settings.bitrateBps)
+            setInteger(MediaFormat.KEY_FRAME_RATE, settings.fps)
+            setFloat(MediaFormat.KEY_I_FRAME_INTERVAL, keyframeIntervalSeconds(settings.keyframeIntervalMs))
             // A steady bitrate suits a narrow Bluetooth link better than bursts.
             val cbr = MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
             if (capabilities.encoderCapabilities?.isBitrateModeSupported(cbr) == true) {
@@ -170,6 +175,7 @@ class H264Encoder(
                 YuvConverter.writeContiguous(frame, buffer, semiPlanar = bufferLayout == BufferLayout.SEMI_PLANAR)
             }
             codec.queueInputBuffer(index, 0, width * height * 3 / 2, waiting.presentationTimeUs, 0)
+            listener.onFrameQueued(waiting.presentationTimeUs)
         } catch (e: IllegalStateException) {
             if (!released.get()) listener.onError(e)
         }
@@ -214,7 +220,19 @@ class H264Encoder(
         override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) = Unit
     }
 
-    private companion object {
-        const val TAG = "H264Encoder"
+    companion object {
+        private const val TAG = "H264Encoder"
+
+        /** The settings the encoder uses when given none: the constants in [StreamProtocol]. */
+        val DEFAULT_SETTINGS = StreamSettings(
+            width = StreamProtocol.TARGET_WIDTH,
+            height = StreamProtocol.TARGET_HEIGHT,
+            fps = StreamProtocol.FRAME_RATE,
+            bitrateBps = StreamProtocol.BIT_RATE,
+            keyframeIntervalMs = StreamProtocol.KEYFRAME_INTERVAL_SECONDS * 1000,
+        )
+
+        /** The interval in seconds. MediaFormat takes a fraction from API 25, so 500 ms stays 0.5 s. */
+        internal fun keyframeIntervalSeconds(intervalMs: Int): Float = intervalMs / 1000f
     }
 }

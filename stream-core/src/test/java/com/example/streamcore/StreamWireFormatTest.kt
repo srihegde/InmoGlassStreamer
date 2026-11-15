@@ -8,6 +8,7 @@ import java.io.InputStream
 import java.net.ProtocolException
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -255,6 +256,295 @@ class StreamWireFormatTest {
         assertEquals(golden, file.inputStream().use { readAll(it) })
     }
 
+    @Test
+    fun roundTripsEveryNewMessageType() {
+        val sent = listOf(
+            StreamMessage.DeviceInfo("""{"model":"Air2","deviceId":"test-device"}"""),
+            StreamMessage.DeviceInfo(""),
+            StreamMessage.ImuBatch(listOf(ImuSample(ImuKind.GYRO, 1_000L, 0.1f, -0.2f, 0.3f))),
+            StreamMessage.ImuBatch(listOf(ImuSample(ImuKind.ACCEL, Long.MAX_VALUE, 0f, 9.81f, -0f))),
+            StreamMessage.FrameTiming(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, sizeBytes = 9, keyframe = false),
+            StreamMessage.FrameTiming(-1L, Long.MIN_VALUE, Long.MAX_VALUE, 4L, 5L, 6L, 7L, 8L, Int.MAX_VALUE, true),
+            StreamMessage.GlassesStats("""{"cpuApp":0.42}"""),
+            StreamMessage.ClockPong(pingId = -1, phoneSendNs = 1L, glassesRecvNs = 2L, glassesSendNs = 3L),
+            StreamMessage.CalibrationInfo("""{"fx":500.0}"""),
+            StreamMessage.StartCapture("run-1", StreamSettings()),
+            StreamMessage.StartCapture("", StreamSettings(65_535, 65_535, 255, Int.MAX_VALUE, Int.MAX_VALUE, 65_535)),
+            StreamMessage.PauseCapture("run-1"),
+            StreamMessage.ResumeCapture(""),
+            StreamMessage.StopCapture("é"),
+            StreamMessage.ClockPing(pingId = 7, phoneSendNs = -5L),
+        ) + CaptureState.values().map { StreamMessage.CaptureStatus(it, "run-1", "state is $it") }
+
+        assertEquals(sent, readAll(ByteArrayInputStream(encode(sent))))
+    }
+
+    @Test
+    fun roundTripsEveryImuKind() {
+        val sent = ImuKind.values().map {
+            StreamMessage.ImuBatch(listOf(ImuSample(it, 5L, 1f, 2f, 3f)))
+        }
+
+        assertEquals(sent, readAll(ByteArrayInputStream(encode(sent))))
+    }
+
+    @Test
+    fun roundTripsNewMessagesAtTheirLimits() {
+        val sent = listOf(
+            StreamMessage.ImuBatch(List(StreamMessage.MAX_IMU_SAMPLES) { ImuSample(ImuKind.ACCEL, it.toLong(), 1f, 2f, 3f) }),
+            // 'é' is two bytes in UTF-8.
+            StreamMessage.DeviceInfo("a".repeat(StreamMessage.MAX_JSON_BYTES)),
+            StreamMessage.GlassesStats("é".repeat(StreamMessage.MAX_JSON_BYTES / 2)),
+            StreamMessage.CalibrationInfo("a".repeat(StreamMessage.MAX_CALIBRATION_JSON_BYTES)),
+            StreamMessage.CaptureStatus(
+                CaptureState.ERROR,
+                "é".repeat(StreamMessage.MAX_RUN_ID_BYTES / 2),
+                "é".repeat(StreamMessage.MAX_STATUS_MESSAGE_BYTES / 2),
+            ),
+            StreamMessage.StartCapture("é".repeat(StreamMessage.MAX_RUN_ID_BYTES / 2), StreamSettings()),
+        )
+
+        assertEquals(sent, readAll(ByteArrayInputStream(encode(sent))))
+    }
+
+    @Test
+    fun imuSampleEqualityIsByValue() {
+        val sample = ImuSample(ImuKind.GYRO, 10L, 1f, 2f, 3f)
+
+        assertEquals(sample, ImuSample(ImuKind.GYRO, 10L, 1f, 2f, 3f))
+        assertEquals(sample.hashCode(), ImuSample(ImuKind.GYRO, 10L, 1f, 2f, 3f).hashCode())
+        assertNotEquals(sample, ImuSample(ImuKind.ACCEL, 10L, 1f, 2f, 3f))
+        assertNotEquals(sample, ImuSample(ImuKind.GYRO, 11L, 1f, 2f, 3f))
+        assertNotEquals(sample, ImuSample(ImuKind.GYRO, 10L, 0f, 2f, 3f))
+        assertNotEquals(sample, ImuSample(ImuKind.GYRO, 10L, 1f, 0f, 3f))
+        assertNotEquals(sample, ImuSample(ImuKind.GYRO, 10L, 1f, 2f, 0f))
+    }
+
+    @Test
+    fun acceptsTheHandBuiltNewPayloadsTheRejectionTestsStartFrom() {
+        // Guards the rejection tests below: each changes one field of a payload that is otherwise valid.
+        val bytes = rawMessage(type = 7, payload = "{}".toByteArray()) +
+            rawMessage(type = 8, payload = imuPayload(count = 1)) +
+            rawMessage(type = 9, payload = timingPayload()) +
+            rawMessage(type = 10, payload = "{}".toByteArray()) +
+            rawMessage(type = 11, payload = pongPayload()) +
+            rawMessage(type = 12, payload = statusPayload()) +
+            rawMessage(type = 13, payload = "{}".toByteArray()) +
+            rawMessage(type = 20, payload = startPayload()) +
+            rawMessage(type = 21, payload = stringPayload("run-1")) +
+            rawMessage(type = 22, payload = stringPayload("run-1")) +
+            rawMessage(type = 23, payload = stringPayload("run-1")) +
+            rawMessage(type = 24, payload = pingPayload())
+
+        assertEquals(12, readAll(ByteArrayInputStream(bytes)).size)
+    }
+
+    @Test
+    fun rejectsNewMessagesWithWrongFixedSize() {
+        assertRejected(rawMessage(type = 9, payload = ByteArray(68)))
+        assertRejected(rawMessage(type = 9, payload = ByteArray(70)))
+        assertRejected(rawMessage(type = 11, payload = ByteArray(27)))
+        assertRejected(rawMessage(type = 11, payload = ByteArray(29)))
+        assertRejected(rawMessage(type = 24, payload = ByteArray(11)))
+        assertRejected(rawMessage(type = 24, payload = ByteArray(13)))
+    }
+
+    @Test
+    fun rejectsImuBatchWithBadCount() {
+        assertRejected(rawMessage(type = 8, payload = imuPayload(count = 0)))
+        assertRejected(rawMessage(type = 8, payload = imuPayload(count = 513)))
+        assertRejected(rawMessage(type = 8, payload = imuPayload(count = 65_535, samples = 1)))
+        assertRejected(rawMessage(type = 8, payload = ByteArray(0)))
+        assertRejected(rawMessage(type = 8, payload = ByteArray(1)))
+    }
+
+    @Test
+    fun rejectsImuBatchWhoseSizeDisagreesWithItsCount() {
+        assertRejected(rawMessage(type = 8, payload = imuPayload(count = 2, samples = 1)))
+        assertRejected(rawMessage(type = 8, payload = imuPayload(count = 1, samples = 2)))
+        assertRejected(rawMessage(type = 8, payload = imuPayload(count = 1) + ByteArray(1)))
+        assertRejected(rawMessage(type = 8, payload = imuPayload(count = 1).let { it.copyOf(it.size - 1) }))
+    }
+
+    @Test
+    fun rejectsUnknownImuKind() {
+        assertRejected(rawMessage(type = 8, payload = imuPayload(count = 1, kind = 0)))
+        assertRejected(rawMessage(type = 8, payload = imuPayload(count = 1, kind = 3)))
+        assertRejected(rawMessage(type = 8, payload = imuPayload(count = 1, kind = 255)))
+    }
+
+    @Test
+    fun rejectsNonFiniteImuValues() {
+        for (bad in listOf(Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)) {
+            assertRejected(rawMessage(type = 8, payload = imuPayload(count = 1, x = bad)))
+            assertRejected(rawMessage(type = 8, payload = imuPayload(count = 1, y = bad)))
+            assertRejected(rawMessage(type = 8, payload = imuPayload(count = 1, z = bad)))
+        }
+    }
+
+    @Test
+    fun rejectsFrameTimingWithNegativeSize() {
+        assertRejected(rawMessage(type = 9, payload = timingPayload(sizeBytes = -1)))
+        assertRejected(rawMessage(type = 9, payload = timingPayload(sizeBytes = Int.MIN_VALUE)))
+    }
+
+    @Test
+    fun rejectsJsonOverItsLimit() {
+        assertRejected(rawMessage(type = 7, payload = ByteArray(StreamMessage.MAX_JSON_BYTES + 1) { 'a'.code.toByte() }))
+        assertRejected(rawMessage(type = 10, payload = ByteArray(StreamMessage.MAX_JSON_BYTES + 1) { 'a'.code.toByte() }))
+        assertRejected(
+            rawMessage(type = 13, payload = ByteArray(StreamMessage.MAX_CALIBRATION_JSON_BYTES + 1) { 'a'.code.toByte() })
+        )
+    }
+
+    @Test
+    fun rejectsInvalidUtf8Json() {
+        val notUtf8 = byteArrayOf(0x61, 0xC3.toByte(), 0x28)
+        assertRejected(rawMessage(type = 7, payload = notUtf8))
+        assertRejected(rawMessage(type = 10, payload = notUtf8))
+        assertRejected(rawMessage(type = 13, payload = notUtf8))
+    }
+
+    @Test
+    fun rejectsUnknownCaptureState() {
+        assertRejected(rawMessage(type = 12, payload = statusPayload(state = 5)))
+        assertRejected(rawMessage(type = 12, payload = statusPayload(state = 255)))
+    }
+
+    @Test
+    fun rejectsCaptureStatusStringsOverTheirLimits() {
+        assertRejected(rawMessage(type = 12, payload = statusPayload(runId = "a".repeat(65))))
+        assertRejected(rawMessage(type = 12, payload = statusPayload(message = "a".repeat(257))))
+    }
+
+    @Test
+    fun rejectsMalformedStringFields() {
+        val notUtf8 = byteArrayOf(0x61, 0xC3.toByte(), 0x28)
+        // A length that reaches past the end of the payload.
+        assertRejected(rawMessage(type = 21, payload = bytesOf { writeShort(5); write("abc".toByteArray()) }))
+        // A missing length, a half length, and bytes left over after the string.
+        assertRejected(rawMessage(type = 21, payload = ByteArray(0)))
+        assertRejected(rawMessage(type = 21, payload = ByteArray(1)))
+        assertRejected(rawMessage(type = 21, payload = stringPayload("run-1") + ByteArray(1)))
+        assertRejected(rawMessage(type = 12, payload = statusPayload() + ByteArray(1)))
+        assertRejected(rawMessage(type = 12, payload = statusPayload().copyOf(4)))
+        assertRejected(rawMessage(type = 12, payload = byteArrayOf(2)))
+        assertRejected(rawMessage(type = 20, payload = startPayload() + ByteArray(1)))
+        assertRejected(rawMessage(type = 20, payload = startPayload().copyOf(startPayload().size - 1)))
+        // Invalid UTF-8.
+        assertRejected(rawMessage(type = 12, payload = statusPayload(runIdBytes = notUtf8)))
+        assertRejected(rawMessage(type = 12, payload = statusPayload(messageBytes = notUtf8)))
+        assertRejected(rawMessage(type = 20, payload = startPayload(runIdBytes = notUtf8)))
+        for (type in 21..23) assertRejected(rawMessage(type = type, payload = stringPayload(notUtf8)))
+    }
+
+    @Test
+    fun rejectsRunIdOverItsLimitInCommands() {
+        val tooLong = "a".repeat(StreamMessage.MAX_RUN_ID_BYTES + 1)
+        for (type in 21..23) assertRejected(rawMessage(type = type, payload = stringPayload(tooLong)))
+        assertRejected(rawMessage(type = 20, payload = startPayload(runIdBytes = tooLong.toByteArray())))
+    }
+
+    @Test
+    fun rejectsNonPositiveStartCaptureSettings() {
+        assertRejected(rawMessage(type = 20, payload = startPayload(width = 0)))
+        assertRejected(rawMessage(type = 20, payload = startPayload(height = 0)))
+        assertRejected(rawMessage(type = 20, payload = startPayload(fps = 0)))
+        assertRejected(rawMessage(type = 20, payload = startPayload(bitrateBps = 0)))
+        assertRejected(rawMessage(type = 20, payload = startPayload(bitrateBps = -1)))
+        assertRejected(rawMessage(type = 20, payload = startPayload(keyframeIntervalMs = 0)))
+        assertRejected(rawMessage(type = 20, payload = startPayload(keyframeIntervalMs = -1)))
+        assertRejected(rawMessage(type = 20, payload = startPayload(imuRateHz = 0)))
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun writerRefusesFpsOverOneByte() {
+        StreamWriter(ByteArrayOutputStream())
+            .write(StreamMessage.StartCapture("run-1", StreamSettings(fps = 256)))
+    }
+
+    @Test
+    fun writerRefusesNewMessagesThatDoNotFitTheirFields() {
+        val tooLongRunId = "a".repeat(StreamMessage.MAX_RUN_ID_BYTES + 1)
+        val refused = listOf<StreamMessage>(
+            StreamMessage.StartCapture("run-1", StreamSettings(fps = 256)),
+            StreamMessage.StartCapture("run-1", StreamSettings(fps = 0)),
+            StreamMessage.StartCapture("run-1", StreamSettings(width = 65_536)),
+            StreamMessage.StartCapture("run-1", StreamSettings(height = 65_536)),
+            StreamMessage.StartCapture("run-1", StreamSettings(imuRateHz = 65_536)),
+            StreamMessage.StartCapture("run-1", StreamSettings(bitrateBps = 0)),
+            StreamMessage.StartCapture("run-1", StreamSettings(keyframeIntervalMs = -1)),
+            StreamMessage.StartCapture(tooLongRunId, StreamSettings()),
+            StreamMessage.PauseCapture(tooLongRunId),
+            StreamMessage.ResumeCapture(tooLongRunId),
+            StreamMessage.StopCapture(tooLongRunId),
+            StreamMessage.CaptureStatus(CaptureState.IDLE, tooLongRunId, ""),
+            StreamMessage.CaptureStatus(CaptureState.IDLE, "", "a".repeat(StreamMessage.MAX_STATUS_MESSAGE_BYTES + 1)),
+            StreamMessage.DeviceInfo("a".repeat(StreamMessage.MAX_JSON_BYTES + 1)),
+            StreamMessage.GlassesStats("a".repeat(StreamMessage.MAX_JSON_BYTES + 1)),
+            StreamMessage.CalibrationInfo("a".repeat(StreamMessage.MAX_CALIBRATION_JSON_BYTES + 1)),
+            StreamMessage.ImuBatch(emptyList()),
+            StreamMessage.ImuBatch(List(StreamMessage.MAX_IMU_SAMPLES + 1) { ImuSample(ImuKind.ACCEL, 0L, 0f, 0f, 0f) }),
+            StreamMessage.FrameTiming(0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, sizeBytes = -1, keyframe = false),
+        )
+
+        for (message in refused) {
+            val bytes = ByteArrayOutputStream()
+            val error = runCatching { StreamWriter(bytes).write(message) }.exceptionOrNull()
+
+            assertTrue("expected IllegalArgumentException for $message, got $error", error is IllegalArgumentException)
+            assertEquals("wrote bytes for $message", 0, bytes.size())
+        }
+    }
+
+    @Test
+    fun encoderDefaultSettingsMatchProtocolConstants() {
+        assertEquals(StreamSettings(320, 240, 30, 400_000, 1000), H264Encoder.DEFAULT_SETTINGS)
+        assertEquals(StreamProtocol.TARGET_WIDTH, H264Encoder.DEFAULT_SETTINGS.width)
+        assertEquals(StreamProtocol.TARGET_HEIGHT, H264Encoder.DEFAULT_SETTINGS.height)
+        assertEquals(StreamProtocol.FRAME_RATE, H264Encoder.DEFAULT_SETTINGS.fps)
+        assertEquals(StreamProtocol.BIT_RATE, H264Encoder.DEFAULT_SETTINGS.bitrateBps)
+        assertEquals(StreamProtocol.KEYFRAME_INTERVAL_SECONDS * 1000, H264Encoder.DEFAULT_SETTINGS.keyframeIntervalMs)
+    }
+
+    @Test
+    fun keyframeIntervalIsFractionalSeconds() {
+        assertEquals(0.5f, H264Encoder.keyframeIntervalSeconds(500))
+        assertEquals(1f, H264Encoder.keyframeIntervalSeconds(1000))
+        assertEquals(2f, H264Encoder.keyframeIntervalSeconds(2000))
+        assertEquals(1.001f, H264Encoder.keyframeIntervalSeconds(1001))
+        assertEquals(0.001f, H264Encoder.keyframeIntervalSeconds(1))
+    }
+
+    @Test
+    fun matchesGoldenBytesP2() {
+        val goldenP2 = listOf(
+            StreamMessage.DeviceInfo("""{"model":"Air2","deviceId":"test-device","appVersion":"2.0"}"""),
+            StreamMessage.ImuBatch(listOf(ImuSample(ImuKind.GYRO, 1_000_000L, 0.1f, -0.2f, 0.3f), ImuSample(ImuKind.ACCEL, 1_002_500L, 0f, 9.81f, 0f))),
+            StreamMessage.FrameTiming(33_333L, 33_333_000L, 58_000_000L, 59_000_000L, 71_000_000L, 72_000_000L, 73_000_000L, 80_000_000L, 12_345, true),
+            StreamMessage.GlassesStats("""{"cpuApp":0.42,"battery":87}"""),
+            StreamMessage.ClockPong(7, 1_000L, 2_000L, 2_500L),
+            StreamMessage.CaptureStatus(CaptureState.ERROR, "run-1", "camera busy"),
+            StreamMessage.CalibrationInfo("""{"fx":500.0}"""),
+            // Pinned to 1.5 Mbps: the golden bytes were made before the default moved to 1 Mbps.
+            StreamMessage.StartCapture("run-1", StreamSettings(bitrateBps = 1_500_000)),
+            StreamMessage.PauseCapture("run-1"), StreamMessage.ResumeCapture("run-1"), StreamMessage.StopCapture("run-1"),
+            StreamMessage.ClockPing(7, 1_000L),
+        )
+        val encoded = encode(goldenP2)
+        // Gradle runs unit tests from the module directory.
+        val file = File("src/test/resources/wire-golden-p2.bin")
+
+        if (!file.exists()) {
+            file.parentFile?.mkdirs()
+            file.writeBytes(encoded)
+            fail("Golden file created; review it and re-run")
+        }
+
+        assertArrayEquals(file.readBytes(), encoded)
+        assertEquals(goldenP2, file.inputStream().use { readAll(it) })
+    }
+
     private fun encode(messages: List<StreamMessage>): ByteArray {
         val bytes = ByteArrayOutputStream()
         val writer = StreamWriter(bytes)
@@ -301,6 +591,56 @@ class StreamWireFormatTest {
     ): ByteArray = bytesOf {
         listOf(upX, upY, upZ).forEach(::writeFloat)
         write(description)
+    }
+
+    /** [count] is what the header claims; [samples] is how many samples follow. */
+    private fun imuPayload(
+        count: Int, samples: Int = count, kind: Int = 1, x: Float = 0f, y: Float = 9.81f, z: Float = 0f,
+    ): ByteArray = bytesOf {
+        writeShort(count)
+        repeat(samples) {
+            writeByte(kind)
+            writeLong(1_000L)
+            listOf(x, y, z).forEach(::writeFloat)
+        }
+    }
+
+    private fun timingPayload(sizeBytes: Int = 100, flags: Int = 1): ByteArray = bytesOf {
+        repeat(8) { writeLong(it.toLong()) }
+        writeInt(sizeBytes)
+        writeByte(flags)
+    }
+
+    private fun pongPayload(): ByteArray = bytesOf { writeInt(7); writeLong(1L); writeLong(2L); writeLong(3L) }
+
+    private fun pingPayload(): ByteArray = bytesOf { writeInt(7); writeLong(1L) }
+
+    private fun stringPayload(text: String): ByteArray = stringPayload(text.toByteArray())
+
+    private fun stringPayload(bytes: ByteArray): ByteArray = bytesOf { writeShort(bytes.size); write(bytes) }
+
+    private fun statusPayload(
+        state: Int = 2,
+        runId: String = "run-1", runIdBytes: ByteArray = runId.toByteArray(),
+        message: String = "ok", messageBytes: ByteArray = message.toByteArray(),
+    ): ByteArray = bytesOf {
+        writeByte(state)
+        write(stringPayload(runIdBytes))
+        write(stringPayload(messageBytes))
+    }
+
+    private fun startPayload(
+        runIdBytes: ByteArray = "run-1".toByteArray(),
+        width: Int = 640, height: Int = 480, fps: Int = 30,
+        bitrateBps: Int = 1_500_000, keyframeIntervalMs: Int = 1000, imuRateHz: Int = 400,
+    ): ByteArray = bytesOf {
+        write(stringPayload(runIdBytes))
+        writeShort(width)
+        writeShort(height)
+        writeByte(fps)
+        writeInt(bitrateBps)
+        writeInt(keyframeIntervalMs)
+        writeShort(imuRateHz)
     }
 
     private fun hex(text: String): ByteArray {

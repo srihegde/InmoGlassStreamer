@@ -1,0 +1,82 @@
+%YAML:1.0
+# Made-up numbers in the layout of OpenLORIS-Scene's sensors.yaml (the intrinsics are fx, cx, fy, cy).
+d400_color_optical_frame:
+   sensor_type: camera
+   sensor_name: d400_color_optical_frame
+   fps: 30
+   width: 64
+   height: 48
+   model: pinhole
+   intrinsics: !!opencv-matrix
+      rows: 1
+      cols: 4
+      dt: d
+      data: [ 6.0250000000000000e+01, 3.2375000000000000e+01,
+          6.0500000000000000e+01, 2.4125000000000000e+01 ]
+   distortion_model: radial-tangential
+   distortion_coefficients: !!opencv-matrix
+      rows: 1
+      cols: 5
+      dt: d
+      data: [ 0., 0., 0., 0., 0. ]
+d400_depth_optical_frame:
+   sensor_type: camera
+   sensor_name: d400_depth_optical_frame
+   fps: 30
+   width: 64
+   height: 48
+   model: pinhole
+   intrinsics: !!opencv-matrix
+      rows: 1
+      cols: 4
+      dt: d
+      data: [ 4.2000000000000000e+01, 3.0000000000000000e+01,
+          4.2500000000000000e+01, 2.2000000000000000e+01 ]
+   distortion_model: radial-tangential
+   distortion_coefficients: !!opencv-matrix
+      rows: 1
+      cols: 5
+      dt: d
+      data: [ 0., 0., 0., 0., 0. ]
+d400_accelerometer:
+   sensor_type: imu
+   sensor_name: d400_accelerometer
+   fps: 250
+   imu_intrinsic: !!opencv-matrix
+      rows: 1
+      cols: 12
+      dt: d
+      data: [ 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0. ]
+   noise_variances: !!opencv-matrix
+      rows: 1
+      cols: 3
+      dt: d
+      data: [ 0., 0., 0. ]
+   bias_variances: !!opencv-matrix
+      rows: 1
+      cols: 3
+      dt: d
+      data: [ 0., 0., 0. ]
+d400_gyroscope:
+   sensor_type: imu
+   sensor_name: d400_gyroscope
+   fps: 400
+   imu_intrinsic: !!opencv-matrix
+      rows: 1
+      cols: 12
+      dt: d
+      data: [ 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0. ]
+   noise_variances: !!opencv-matrix
+      rows: 1
+      cols: 3
+      dt: d
+      data: [ 0., 0., 0. ]
+   bias_variances: !!opencv-matrix
+      rows: 1
+      cols: 3
+      dt: d
+      data: [ 0., 0., 0. ]
+odometer:
+   sensor_type: odom
+   sensor_name: odometer
+   fps: 0
