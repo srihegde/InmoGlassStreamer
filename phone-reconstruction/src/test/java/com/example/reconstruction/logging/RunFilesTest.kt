@@ -21,6 +21,29 @@ class RunFilesTest {
     }
 
     @Test
+    fun aSendsFolderIsUnderViewsInTheRoot() {
+        val root = File("/storage/emulated/0/Android/data/app/files")
+        assertEquals(File(root, "views/20261115-100000-a1b2"), RunFiles.viewDir(root, "20261115-100000-a1b2"))
+    }
+
+    @Test
+    fun aTransferIdMustBeAPlainName() {
+        val root = File("/files")
+        for (bad in listOf("", ".", "..", "a/b", "a\\b", "../x", "a\u0000b")) {
+            assertThrows("\"$bad\" is refused", IllegalArgumentException::class.java) { RunFiles.viewDir(root, bad) }
+        }
+    }
+
+    @Test
+    fun theViewFilesAndHeadersAreTheOnesTheValidatorExpects() {
+        // tools/replay/validate_run.py's VIEW_JSON and VIEW_CSV_HEADERS.
+        assertEquals("views", RunFiles.VIEWS_DIR)
+        assertEquals("view.json", RunFiles.VIEW_JSON)
+        assertEquals("render_fps.csv", RunFiles.RENDER_FPS_CSV)
+        assertEquals("phoneNs,glassesNs,renderFps,pointsDrawn", RunFiles.RENDER_FPS_HEADER)
+    }
+
+    @Test
     fun theFilesAndHeadersAreTheOnesTheValidatorExpects() {
         // tools/replay/validate_run.py's CSV_HEADERS.
         assertEquals("stream-index.csv", RunFiles.STREAM_INDEX)

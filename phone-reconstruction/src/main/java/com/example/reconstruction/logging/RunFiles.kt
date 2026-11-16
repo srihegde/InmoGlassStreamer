@@ -62,12 +62,31 @@ object RunFiles {
     const val STREAM_INDEX = "stream-index.csv"
     const val STREAM_INDEX_HEADER = "seq,type,phoneRecvNs,bytes"
 
+    /**
+     * What a send to the glasses leaves, in a folder of its own, `views/<transferId>/`, next to `runs/`:
+     * [VIEW_JSON], `events.csv` (the run folder's name and header, see [LogKind.EVENTS]) and [RENDER_FPS_CSV].
+     * tools/replay/validate_run.py recognises such a folder by its view.json.
+     */
+    const val VIEWS_DIR = "views"
+
+    /** What the send was and how it went: the transfer, the render-fps summary, the settings, the clock samples, the outcome. */
+    const val VIEW_JSON = "view.json"
+
+    /** One row for each ViewerStats message the glasses sent while the model was shown. */
+    const val RENDER_FPS_CSV = "render_fps.csv"
+    const val RENDER_FPS_HEADER = "phoneNs,glassesNs,renderFps,pointsDrawn"
+
     /** The folder of run [runId] in [root], the app's external files. Throws for an ID that isn't a plain name. */
-    fun runDir(root: File, runId: String): File {
-        require(runId.isNotEmpty() && runId != "." && runId != ".." && runId.none { it == '/' || it == '\\' || it == '\u0000' }) {
-            "A run ID must be a plain name, not \"$runId\""
+    fun runDir(root: File, runId: String): File = File(File(root, RUNS_DIR), plainName(runId, "A run ID"))
+
+    /** The folder of the send [transferId] in [root], the app's external files. Throws for an ID that isn't a plain name. */
+    fun viewDir(root: File, transferId: String): File = File(File(root, VIEWS_DIR), plainName(transferId, "A transfer ID"))
+
+    private fun plainName(id: String, what: String): String {
+        require(id.isNotEmpty() && id != "." && id != ".." && id.none { it == '/' || it == '\\' || it == '\u0000' }) {
+            "$what must be a plain name, not \"$id\""
         }
-        return File(File(root, RUNS_DIR), runId)
+        return id
     }
 
     /** [text] as a CSV cell: as it is, or in quotes (doubling those inside) when it holds a comma, a quote or a line break. */

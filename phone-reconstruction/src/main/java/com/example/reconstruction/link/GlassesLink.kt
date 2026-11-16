@@ -43,6 +43,7 @@ class GlassesLink(
 
     // Guarded by this.
     private var current: Downlink? = null
+    private var metered: Downlink? = null // current, metered
     private var wake: ScheduledFuture<*>? = null
     private var nextSnapshotNs = 0L
     private var lastFailureLoggedNs: Long? = null
@@ -52,6 +53,10 @@ class GlassesLink(
     val connected: Boolean
         @Synchronized get() = current != null
 
+    /** The connection's downlink, metered into [meter]; null while no connection is up. */
+    val downlink: Downlink?
+        @Synchronized get() = metered
+
     /** Whether the timer is set to wake; false once the connection has ended. */
     internal val timerSet: Boolean
         @Synchronized get() = wake != null
@@ -60,25 +65,32 @@ class GlassesLink(
     fun onDownlinkOpened(downlink: Downlink) {
         wake?.cancel(false)
         current = downlink
+        val m = Metered(downlink)
+        metered = m
         meter.snapshot() // the first period starts with the connection
         nextSnapshotNs = clock() + snapshotPeriodNs
         // The session forgets the old connection's pings first, so no pong of theirs reaches the new estimate.
-        glasses.onConnected(Metered(downlink))
+        glasses.onConnected(m)
         clockOffset = ClockOffsetEstimator()
         schedule(0L)
     }
 
-    /** Takes the connection's last snapshot. Does nothing unless [downlink] is the current connection's. */
-    fun onDownlinkClosed(downlink: Downlink) {
+    /**
+     * Takes the connection's last snapshot. Does nothing unless [downlink] is the current connection's;
+     * returns whether it was.
+     */
+    fun onDownlinkClosed(downlink: Downlink): Boolean {
         val last = synchronized(this) {
-            if (downlink !== current) return
+            if (downlink !== current) return false
             current = null
+            metered = null
             glasses.onDisconnected()
             wake?.cancel(false)
             wake = null
             meter.snapshot()
         }
         pass(last)
+        return true
     }
 
     /**
@@ -114,6 +126,7 @@ class GlassesLink(
     override fun close() {
         synchronized(this) {
             current = null
+            metered = null
             wake?.cancel(false)
             wake = null
         }

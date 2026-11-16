@@ -19,6 +19,11 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        // Inmo's AR SDK (head tracking on the glasses) is published only here.
+        maven {
+            url = uri("https://gitee.com/inmolens/inmo-ar-sdk/raw/master")
+            content { includeGroup("com.inmo") }
+        }
     }
 }
 

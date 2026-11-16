@@ -128,6 +128,25 @@ class GlassesLinkTest {
     }
 
     @Test
+    fun theDownlinkIsTheCurrentConnectionsMetered() {
+        assertNull("no connection", link.downlink)
+        val first = FakeDownlink()
+        val second = FakeDownlink()
+        link.onDownlinkOpened(first)
+        link.onDownlinkOpened(second)
+        val current = link.downlink!!
+        assertTrue(current.send(StreamMessage.CloseViewer("t-1")))
+        assertEquals(listOf<StreamMessage>(StreamMessage.CloseViewer("t-1")), second.sent)
+        assertTrue("it is counted", link.meter.snapshot().downBytes > 0)
+
+        assertFalse("the end of a replaced connection is stale", link.onDownlinkClosed(first))
+        assertTrue(link.downlink === current)
+        assertTrue(link.onDownlinkClosed(second))
+        assertNull(link.downlink)
+        assertFalse("already ended", link.onDownlinkClosed(second))
+    }
+
+    @Test
     fun whatGoesDownIsMeteredWhenItIsSent() {
         val downlink = FakeDownlink()
         link.onDownlinkOpened(downlink)

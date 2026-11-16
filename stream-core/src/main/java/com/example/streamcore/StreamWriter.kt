@@ -20,8 +20,10 @@ class StreamWriter(output: OutputStream, bufferBytes: Int = DEFAULT_BUFFER_BYTES
      * for a payload larger than the reader accepts, for a [StreamMessage.SessionInfo] whose
      * description is over [StreamMessage.MAX_DESCRIPTION_BYTES] bytes of UTF-8, and for the other
      * messages with a field the reader would reject for its size or range: a string or JSON text over
-     * its limit, an [StreamMessage.ImuBatch] of no samples or too many, a negative frame size, or
-     * [StreamSettings] that are not positive or don't fit their wire fields.
+     * its limit, an [StreamMessage.ImuBatch] of no samples or too many, a negative frame size,
+     * [StreamSettings] that are not positive or don't fit their wire fields, or a model message the
+     * reader would reject (a [StreamMessage.ModelChunk] over [StreamProtocol.MODEL_CHUNK_BYTES], a
+     * [StreamMessage.ModelHeader] with too many points or a vector that isn't finite or unit length).
      */
     @Synchronized
     fun write(message: StreamMessage, flush: Boolean = true) {
@@ -176,6 +178,80 @@ class StreamWriter(output: OutputStream, bufferBytes: Int = DEFAULT_BUFFER_BYTES
                 writeHeader(StreamMessage.TYPE_CLOCK_PING, StreamMessage.CLOCK_PING_PAYLOAD_BYTES)
                 out.writeInt(message.pingId)
                 out.writeLong(message.phoneSendNs)
+            }
+            is StreamMessage.ModelHeader -> {
+                val id = utf8Limited("Transfer id", message.transferId, StreamMessage.MAX_RUN_ID_BYTES)
+                val name = utf8Limited("Source name", message.sourceName, StreamMessage.MAX_DESCRIPTION_BYTES)
+                require(message.pointCount in 1..StreamMessage.MAX_MODEL_POINTS) {
+                    "Point count ${message.pointCount} is outside 1..${StreamMessage.MAX_MODEL_POINTS}"
+                }
+                require(message.payloadBytes > 0) { "Payload size ${message.payloadBytes} is not positive" }
+                require(message.encoding == StreamProtocol.MODEL_ENCODING_QUANTIZED) {
+                    "Unknown model encoding ${message.encoding}"
+                }
+                val vectors = listOf(message.boxMin, message.boxMax, message.up, message.front)
+                require(vectors.all { v -> v.all { it.isFinite() } }) { "Model header holds a non-finite number" }
+                require((0..2).all { message.boxMin[it] <= message.boxMax[it] }) { "Bounding box min is above its max" }
+                require(StreamMessage.isUnitLength(*message.up)) { "Up vector is not unit length" }
+                require(StreamMessage.isUnitLength(*message.front)) { "Front vector is not unit length" }
+                writeHeader(
+                    StreamMessage.TYPE_MODEL_HEADER,
+                    2 + id.size + StreamMessage.MODEL_HEADER_FIXED_BYTES + 2 + name.size,
+                )
+                writeString(id)
+                out.writeInt(message.pointCount)
+                out.writeInt(message.payloadBytes)
+                vectors.forEach { v -> v.forEach(out::writeFloat) }
+                out.writeByte(message.encoding)
+                writeString(name)
+            }
+            is StreamMessage.ModelChunk -> {
+                val id = utf8Limited("Transfer id", message.transferId, StreamMessage.MAX_RUN_ID_BYTES)
+                require(message.offset >= 0) { "Chunk offset ${message.offset} is negative" }
+                require(message.data.size <= StreamMessage.MAX_MODEL_CHUNK_BYTES) {
+                    "Chunk of ${message.data.size} bytes exceeds the ${StreamMessage.MAX_MODEL_CHUNK_BYTES}-byte limit"
+                }
+                writeHeader(
+                    StreamMessage.TYPE_MODEL_CHUNK,
+                    2 + id.size + StreamMessage.MODEL_CHUNK_HEADER_BYTES + message.data.size,
+                )
+                writeString(id)
+                out.writeInt(message.offset)
+                out.write(message.data)
+            }
+            is StreamMessage.ModelEnd -> {
+                val id = utf8Limited("Transfer id", message.transferId, StreamMessage.MAX_RUN_ID_BYTES)
+                require(message.crc32 in 0..StreamMessage.MAX_U32) { "CRC-32 ${message.crc32} is not an unsigned 32-bit value" }
+                writeHeader(StreamMessage.TYPE_MODEL_END, 2 + id.size + StreamMessage.MODEL_END_CRC_BYTES)
+                writeString(id)
+                out.writeInt(message.crc32.toInt())
+            }
+            is StreamMessage.CloseViewer -> writeRunIdMessage(StreamMessage.TYPE_CLOSE_VIEWER, message.transferId)
+            is StreamMessage.ModelStatus -> {
+                val id = utf8Limited("Transfer id", message.transferId, StreamMessage.MAX_RUN_ID_BYTES)
+                val reason = utf8Limited("Status reason", message.reason, StreamMessage.MAX_STATUS_MESSAGE_BYTES)
+                require(message.bytes >= 0) { "Byte count ${message.bytes} is negative" }
+                writeHeader(
+                    StreamMessage.TYPE_MODEL_STATUS,
+                    1 + 2 + id.size + StreamMessage.MODEL_STATUS_FIXED_BYTES + 2 + reason.size,
+                )
+                out.writeByte(message.state.wire)
+                writeString(id)
+                out.writeInt(message.bytes)
+                out.writeLong(message.glassesNs)
+                writeString(reason)
+            }
+            is StreamMessage.ViewerStats -> {
+                val id = utf8Limited("Transfer id", message.transferId, StreamMessage.MAX_RUN_ID_BYTES)
+                require(message.renderFps.isFinite() && message.renderFps >= 0f) {
+                    "Render rate ${message.renderFps} is not a finite, non-negative number"
+                }
+                require(message.pointsDrawn >= 0) { "Points drawn ${message.pointsDrawn} is negative" }
+                writeHeader(StreamMessage.TYPE_VIEWER_STATS, 2 + id.size + StreamMessage.VIEWER_STATS_FIXED_BYTES)
+                writeString(id)
+                out.writeLong(message.glassesNs)
+                out.writeFloat(message.renderFps)
+                out.writeInt(message.pointsDrawn)
             }
         }
         if (flush) out.flush()

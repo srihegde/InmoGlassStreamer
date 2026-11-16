@@ -66,6 +66,13 @@ class StreamReader(input: InputStream) {
                 StreamMessage.TYPE_RESUME_CAPTURE -> return StreamMessage.ResumeCapture(parseRunId("ResumeCapture", payload))
                 StreamMessage.TYPE_STOP_CAPTURE -> return StreamMessage.StopCapture(parseRunId("StopCapture", payload))
                 StreamMessage.TYPE_CLOCK_PING -> return parseClockPing(payload)
+                StreamMessage.TYPE_MODEL_HEADER -> return parseModelHeader(payload)
+                StreamMessage.TYPE_MODEL_CHUNK -> return parseModelChunk(payload)
+                StreamMessage.TYPE_MODEL_END -> return parseModelEnd(payload)
+                StreamMessage.TYPE_CLOSE_VIEWER ->
+                    return StreamMessage.CloseViewer(parseRunId("CloseViewer", payload, "transfer id"))
+                StreamMessage.TYPE_MODEL_STATUS -> return parseModelStatus(payload)
+                StreamMessage.TYPE_VIEWER_STATS -> return parseViewerStats(payload)
                 // Unknown type: its payload is already read and dropped, so go on to the next message.
                 else -> Unit
             }
@@ -285,10 +292,93 @@ class StreamReader(input: InputStream) {
         )
     }
 
-    /** The run id a pause, resume or stop names: the whole payload is the one string. */
-    private fun parseRunId(name: String, payload: ByteArray): String {
+    private fun parseModelHeader(payload: ByteArray): StreamMessage.ModelHeader {
         val data = DataInputStream(payload.inputStream())
-        val runId = data.readString("$name run id", StreamMessage.MAX_RUN_ID_BYTES)
+        val transferId = data.readString("ModelHeader transfer id", StreamMessage.MAX_RUN_ID_BYTES)
+        data.requireAtLeast("ModelHeader", StreamMessage.MODEL_HEADER_FIXED_BYTES)
+        val pointCount = data.readInt()
+        val payloadBytes = data.readInt()
+        val boxMin = data.readFiniteVector("boxMin")
+        val boxMax = data.readFiniteVector("boxMax")
+        val up = data.readFiniteVector("up")
+        val front = data.readFiniteVector("front")
+        val encoding = data.readUnsignedByte()
+        val sourceName = data.readString("ModelHeader source name", StreamMessage.MAX_DESCRIPTION_BYTES)
+        data.requireNoMoreBytes("ModelHeader")
+        if (pointCount < 1 || pointCount > StreamMessage.MAX_MODEL_POINTS) {
+            throw ProtocolException("ModelHeader has $pointCount points, expected 1..${StreamMessage.MAX_MODEL_POINTS}")
+        }
+        if (payloadBytes <= 0) throw ProtocolException("ModelHeader payload size $payloadBytes is not positive")
+        if (encoding != StreamProtocol.MODEL_ENCODING_QUANTIZED) throw ProtocolException("Unknown model encoding $encoding")
+        if ((0..2).any { boxMin[it] > boxMax[it] }) throw ProtocolException("ModelHeader box min is above its max")
+        requireUnitLength("Up vector", up[0], up[1], up[2])
+        requireUnitLength("Front vector", front[0], front[1], front[2])
+        return StreamMessage.ModelHeader(
+            transferId, pointCount, payloadBytes, boxMin, boxMax, up, front, encoding, sourceName,
+        )
+    }
+
+    private fun parseModelChunk(payload: ByteArray): StreamMessage.ModelChunk {
+        val data = DataInputStream(payload.inputStream())
+        val transferId = data.readString("ModelChunk transfer id", StreamMessage.MAX_RUN_ID_BYTES)
+        data.requireAtLeast("ModelChunk", StreamMessage.MODEL_CHUNK_HEADER_BYTES)
+        val offset = data.readInt()
+        if (offset < 0) throw ProtocolException("ModelChunk offset is over ${Int.MAX_VALUE}")
+        val size = data.available()
+        if (size > StreamMessage.MAX_MODEL_CHUNK_BYTES) {
+            throw ProtocolException("ModelChunk carries $size bytes, over the ${StreamMessage.MAX_MODEL_CHUNK_BYTES}-byte limit")
+        }
+        val bytes = ByteArray(size)
+        data.readFully(bytes)
+        return StreamMessage.ModelChunk(transferId, offset, bytes)
+    }
+
+    private fun parseModelEnd(payload: ByteArray): StreamMessage.ModelEnd {
+        val data = DataInputStream(payload.inputStream())
+        val transferId = data.readString("ModelEnd transfer id", StreamMessage.MAX_RUN_ID_BYTES)
+        if (data.available() != StreamMessage.MODEL_END_CRC_BYTES) {
+            throw ProtocolException(
+                "ModelEnd has ${data.available()} bytes after its transfer id, expected ${StreamMessage.MODEL_END_CRC_BYTES}"
+            )
+        }
+        return StreamMessage.ModelEnd(transferId, data.readInt().toLong() and StreamMessage.MAX_U32)
+    }
+
+    private fun parseModelStatus(payload: ByteArray): StreamMessage.ModelStatus {
+        val data = DataInputStream(payload.inputStream())
+        if (data.available() < 1) throw ProtocolException("ModelStatus payload is empty")
+        val stateWire = data.readUnsignedByte()
+        val state = ModelState.fromWire(stateWire) ?: throw ProtocolException("Unknown model state $stateWire")
+        val transferId = data.readString("ModelStatus transfer id", StreamMessage.MAX_RUN_ID_BYTES)
+        data.requireAtLeast("ModelStatus", StreamMessage.MODEL_STATUS_FIXED_BYTES)
+        val bytes = data.readInt()
+        val glassesNs = data.readLong()
+        val reason = data.readString("ModelStatus reason", StreamMessage.MAX_STATUS_MESSAGE_BYTES)
+        data.requireNoMoreBytes("ModelStatus")
+        if (bytes < 0) throw ProtocolException("ModelStatus byte count is over ${Int.MAX_VALUE}")
+        return StreamMessage.ModelStatus(transferId, state, bytes, glassesNs, reason)
+    }
+
+    private fun parseViewerStats(payload: ByteArray): StreamMessage.ViewerStats {
+        val data = DataInputStream(payload.inputStream())
+        val transferId = data.readString("ViewerStats transfer id", StreamMessage.MAX_RUN_ID_BYTES)
+        if (data.available() != StreamMessage.VIEWER_STATS_FIXED_BYTES) {
+            throw ProtocolException(
+                "ViewerStats has ${data.available()} bytes after its transfer id, expected ${StreamMessage.VIEWER_STATS_FIXED_BYTES}"
+            )
+        }
+        val glassesNs = data.readLong()
+        val renderFps = data.readFinite("renderFps")
+        val pointsDrawn = data.readInt()
+        if (renderFps < 0f) throw ProtocolException("ViewerStats render rate $renderFps is negative")
+        if (pointsDrawn < 0) throw ProtocolException("ViewerStats points drawn is over ${Int.MAX_VALUE}")
+        return StreamMessage.ViewerStats(transferId, glassesNs, renderFps, pointsDrawn)
+    }
+
+    /** The run id a pause, resume or stop names: the whole payload is the one string. */
+    private fun parseRunId(name: String, payload: ByteArray, what: String = "run id"): String {
+        val data = DataInputStream(payload.inputStream())
+        val runId = data.readString("$name $what", StreamMessage.MAX_RUN_ID_BYTES)
         data.requireNoMoreBytes(name)
         return runId
     }
@@ -303,6 +393,14 @@ class StreamReader(input: InputStream) {
         readFully(bytes)
         return decodeUtf8(what, bytes, 0, length)
     }
+
+    private fun DataInputStream.requireAtLeast(name: String, bytes: Int) {
+        if (available() < bytes) throw ProtocolException("$name payload is cut short: $bytes more bytes expected")
+    }
+
+    /** Three finite floats, as a vector. */
+    private fun DataInputStream.readFiniteVector(name: String): FloatArray =
+        floatArrayOf(readFinite("$name x"), readFinite("$name y"), readFinite("$name z"))
 
     private fun DataInputStream.requireNoMoreBytes(name: String) {
         if (available() != 0) throw ProtocolException("$name payload has ${available()} bytes after its last field")

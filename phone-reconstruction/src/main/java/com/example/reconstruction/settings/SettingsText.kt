@@ -35,6 +35,9 @@ object SettingsText {
     /** [bps] in megabits per second without a needless ".0": "0.5", "1", "1.5". */
     fun megabitsPerSecond(bps: Int): String = trimmed(bps / 1_000_000.0)
 
+    /** A point count in thousands: "50k", "100k". */
+    fun thousands(points: Int): String = "${trimmed(points / 1000.0)}k"
+
     /** [ms] in seconds without a needless ".0": "0.5", "1", "2". */
     fun seconds(ms: Int): String = trimmed(ms / 1000.0)
 

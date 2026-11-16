@@ -49,6 +49,7 @@ import com.example.reconstruction.session.SessionController
 import com.example.reconstruction.session.SessionState
 import com.example.reconstruction.session.StatusText
 import com.example.reconstruction.export.ModelSaver
+import com.example.reconstruction.glassesview.SendState
 import com.example.reconstruction.settings.Processor
 import com.example.reconstruction.settings.ReconSettings
 import com.example.reconstruction.settings.SettingsSheet
@@ -67,6 +68,7 @@ import org.opencv.android.OpenCVLoader
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.text.NumberFormat
 import java.time.OffsetDateTime
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
@@ -98,7 +100,10 @@ import kotlin.concurrent.thread
  * launching the running app again with different ones starts the screen afresh if no capture is open.
  *
  * Stop saves the model in the app's external files folder (`models`), unless the settings say not to:
- * then Done offers Save. If saving fails, Done says why and offers Retry.
+ * then Done offers Save. If saving fails, Done says why and offers Retry. Once the model is final, Done's
+ * Send to glasses sends it to the connected glasses, thinned to Settings' Points sent to glasses; the line
+ * under the buttons follows the transfer and then what the glasses report, and Close on glasses (or New
+ * capture) closes the model there.
  *
  * With Logging on, each capture also saves its run log in the app's external files (`runs/<runId>`), and
  * Record only, offered next to Start whenever an input is connected, makes a capture that only streams
@@ -155,6 +160,9 @@ class MainActivity : AppCompatActivity(), CaptureCoordinator.Listener, SettingsS
     private lateinit var newCaptureButton: Button
     private lateinit var saveButton: Button
     private lateinit var retryButton: Button
+    private lateinit var sendRow: View
+    private lateinit var sendStatus: TextView
+    private lateinit var closeOnGlassesButton: Button
 
     private var lastInputStatus: InputStatus? = null
     private var noPosesForMs = 0L
@@ -163,6 +171,9 @@ class MainActivity : AppCompatActivity(), CaptureCoordinator.Listener, SettingsS
 
     /** Main thread only. */
     private var saveState: CaptureCoordinator.SaveState = CaptureCoordinator.SaveState.None
+
+    /** Main thread only. */
+    private var sendState: SendState = SendState.Idle
 
     private val calibrations: CalibrationStore? by lazy {
         getExternalFilesDir(CalibrationStore.DIR_NAME)?.let(::CalibrationStore)
@@ -263,6 +274,8 @@ class MainActivity : AppCompatActivity(), CaptureCoordinator.Listener, SettingsS
         newCaptureButton.setOnClickListener { controller.newCapture() }
         saveButton.setOnClickListener { coordinator.saveModel() }
         retryButton.setOnClickListener { coordinator.saveModel() }
+        sendButton.setOnClickListener { coordinator.sendModelToGlasses() }
+        closeOnGlassesButton.setOnClickListener { coordinator.closeOnGlasses() }
         // render() enables the gear only while settings may change.
         settingsButton.setOnClickListener { showSettings() }
 
@@ -339,6 +352,8 @@ class MainActivity : AppCompatActivity(), CaptureCoordinator.Listener, SettingsS
         lastInputStatus = status
         this.noPosesForMs = noPosesForMs
         showBanner()
+        // Whether the glasses are connected isn't reported otherwise.
+        showSendState(controller.state)
     }
 
     override fun onStats(keyframes: Int, points: Int) {
@@ -353,6 +368,14 @@ class MainActivity : AppCompatActivity(), CaptureCoordinator.Listener, SettingsS
         mainHandler.post {
             saveState = state
             render(controller.state)
+        }
+    }
+
+    override fun onSendState(state: SendState) {
+        // Posted, since it can come while the controller is reporting a phase.
+        mainHandler.post {
+            sendState = state
+            showSendState(controller.state)
         }
     }
 
@@ -581,6 +604,7 @@ class MainActivity : AppCompatActivity(), CaptureCoordinator.Listener, SettingsS
         sendButton.isVisible = phase == Phase.DONE && !state.recordOnly
         newCaptureButton.isVisible = phase == Phase.DONE
         showSaveState(state)
+        showSendState(state)
 
         modelView.setInsetFrozen(phase == Phase.PAUSED)
     }
@@ -605,6 +629,34 @@ class MainActivity : AppCompatActivity(), CaptureCoordinator.Listener, SettingsS
         saveButton.isVisible = done && state == CaptureCoordinator.SaveState.Unsaved
         retryButton.isVisible = done && state is CaptureCoordinator.SaveState.Failed
         newCaptureButton.isEnabled = state != CaptureCoordinator.SaveState.Saving
+    }
+
+    /**
+     * In Done: Send to glasses is enabled when [CaptureCoordinator.canSendToGlasses] says so, and reads
+     * "Glasses not connected" while they aren't. The line under the buttons follows the send and then
+     * what the glasses report, with Close on glasses while they show the model.
+     */
+    private fun showSendState(session: SessionState) {
+        val connected = coordinator.glassesConnected
+        sendButton.isEnabled = coordinator.canSendToGlasses
+        sendButton.setText(if (connected) R.string.send_to_glasses else R.string.glasses_not_connected)
+        val state = sendState
+        val line = when (state) {
+            SendState.Idle -> null
+            is SendState.Sending -> state.etaS?.let { getString(R.string.sending_to_glasses, state.percent, it) }
+                ?: getString(R.string.sending_to_glasses_no_eta, state.percent)
+            is SendState.OnGlasses ->
+                getString(R.string.on_glasses, NumberFormat.getIntegerInstance().format(state.points), state.transferMs / 1000.0)
+            SendState.Placing -> getString(R.string.glasses_placing)
+            SendState.Placed -> getString(R.string.glasses_placed)
+            SendState.TrackingLost -> getString(R.string.glasses_tracking_lost)
+            is SendState.Failed -> getString(R.string.glasses_failed, state.reason)
+        }
+        val shown = session.phase == Phase.DONE && !session.recordOnly
+        sendStatus.text = line
+        sendRow.isVisible = shown && line != null
+        closeOnGlassesButton.isVisible = shown && (state is SendState.OnGlasses || state == SendState.Placing ||
+            state == SendState.Placed || state == SendState.TrackingLost)
     }
 
     private fun appVersion(): String =
@@ -640,6 +692,9 @@ class MainActivity : AppCompatActivity(), CaptureCoordinator.Listener, SettingsS
         newCaptureButton = findViewById(R.id.new_capture_button)
         saveButton = findViewById(R.id.save_button)
         retryButton = findViewById(R.id.retry_button)
+        sendRow = findViewById(R.id.send_row)
+        sendStatus = findViewById(R.id.send_status)
+        closeOnGlassesButton = findViewById(R.id.close_on_glasses_button)
     }
 
     private companion object {

@@ -18,8 +18,14 @@ import com.example.reconstruction.fusion.NativeFusion
 import com.example.reconstruction.fusion.blocksOneAtATime
 import com.example.reconstruction.geometry.Pose
 import com.example.reconstruction.geometry.Vec3
+import com.example.reconstruction.glassesview.ModelOrientation
+import com.example.reconstruction.glassesview.ModelSender
+import com.example.reconstruction.glassesview.SendState
+import com.example.reconstruction.glassesview.VoxelThinner
+import com.example.reconstruction.glassesview.cameraForward
 import com.example.reconstruction.input.Downlink
 import com.example.reconstruction.input.InputInfo
+import com.example.reconstruction.input.InputKind
 import com.example.reconstruction.input.InputListener
 import com.example.reconstruction.input.InputStatus
 import com.example.reconstruction.input.PoseSource
@@ -28,6 +34,8 @@ import com.example.reconstruction.link.ClockSample
 import com.example.reconstruction.link.GlassesLink
 import com.example.reconstruction.logging.CaptureLogging
 import com.example.reconstruction.logging.Stage
+import com.example.reconstruction.logging.ViewLogger
+import com.example.reconstruction.logging.ViewRecorder
 import com.example.reconstruction.pipeline.DepthStage
 import com.example.reconstruction.pipeline.FusedKeyframe
 import com.example.reconstruction.pipeline.Keyframe
@@ -60,6 +68,8 @@ import com.example.reconstruction.viewer.SceneSnapshot
 import com.example.streamcore.I420Frame
 import com.example.streamcore.StreamMessage
 import com.example.streamcore.Tracking
+import com.example.streamcore.model.EncodedModel
+import com.example.streamcore.model.PointCloudCodec
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
@@ -70,6 +80,7 @@ import java.time.temporal.ChronoUnit
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 /**
@@ -137,6 +148,19 @@ import kotlin.concurrent.thread
  * record-only capture ([SessionState.recordOnly]) starts the glasses' capture and the log, and nothing
  * else: no tracker, depth, fusion or model. When the log stops for lack of space [tick] tells [controller].
  *
+ * Done's model can be sent to the glasses ([sendModelToGlasses]) while they are connected: it is thinned to
+ * Settings' Points sent to glasses and encoded off the main thread, then a [ModelSender] sends it over the
+ * connection's downlink with a new transfer ID each time. The glasses' ModelStatus and ViewerStats go to
+ * the sender, and so do [tick] (which fails a send the glasses stopped answering) and the connection
+ * ending. Every call to the sender is made on the main thread, so its states reach [Listener.onSendState]
+ * there and in order. Close on glasses ([closeOnGlasses]), New capture and Start close the viewer on the
+ * glasses first, so it is never open while their camera is.
+ *
+ * With Logging on when a send starts, that send is logged in a folder of its own, `views/<transferId>/`
+ * (see [ViewLogger]); the setting is read once, there, so turning it off mid-send doesn't cut the log
+ * short. The log ends when the sender returns to Idle or fails, when another send starts, or in [close]; the
+ * clock samples that arrive meanwhile go in it. With Logging off nothing is created for a send.
+ *
  * The [InputListener] calls may come from any thread. [newSession] is called on the input's thread;
  * [tick] and [onPhaseChanged] on the main thread, the only thread that touches [controller]: calls to
  * it from other threads go through [mainThread]. Call [close] when done, off the main thread: it waits
@@ -199,6 +223,9 @@ class CaptureCoordinator(
 
         /** The model's [SaveState] has changed. Called on whichever thread changed it, one call at a time. */
         fun onSaveState(state: SaveState)
+
+        /** Where sending Done's model to the glasses has got to (see [sendModelToGlasses]); on the main thread. */
+        fun onSendState(state: SendState) {}
     }
 
     /** Every pose from the current connection, for looking up the pose at a frame's time. */
@@ -221,6 +248,42 @@ class CaptureCoordinator(
 
     /** The connection's pings, link figures and clock offset. */
     val link = GlassesLink(glasses, nanoClock, onSnapshot = { GlassesLink.logSnapshot(it); logging.onLinkSnapshot(it) })
+
+    /** Sends Done's model to the glasses. Main thread only, the glasses' statuses included. */
+    private val sender = ModelSender(nanoClock, SenderEvents())
+
+    /** The log of the send under way, if it is logged. Written on the main thread, and by [close]. */
+    @Volatile private var view: ViewRecorder? = null
+
+    /** The send logs that may still be writing, so [close] can wait for them. Guarded by itself. */
+    private val viewLoggers = ArrayList<ViewLogger>()
+
+    /** What the Done screen's send line shows. Written on the main thread. */
+    @Volatile private var sendState: SendState = SendState.Idle
+
+    /** The model is being thinned and encoded for a send; meanwhile the sender's states (an earlier send's) aren't shown. */
+    @Volatile private var preparing = false
+
+    /** Goes up with each send and each cancel (and [close]), so a model prepared for a send that has been cancelled is dropped. */
+    private val sendGeneration = AtomicInteger()
+
+    /** Whether the glasses are connected: Bluetooth is the input and its connection is up. A replay's downlink doesn't count. */
+    val glassesConnected: Boolean get() = settings().input == InputKind.GLASSES && link.connected
+
+    /**
+     * Whether Done's Send to glasses can go now: the glasses are connected, the capture's model is final
+     * (unsaved, saved, or failed to save, but not still being finished or written), and no send is being
+     * prepared or under way. A record-only capture has no model to send.
+     */
+    val canSendToGlasses: Boolean
+        get() {
+            // Asked at every tick, so in any other phase it answers without the lock.
+            if (phase != Phase.DONE || !glassesConnected || preparing || sendState is SendState.Sending) return false
+            return synchronized(lock) {
+                val state = capture?.saveState
+                phase == Phase.DONE && (state == SaveState.Unsaved || state is SaveState.Saved || state is SaveState.Failed)
+            }
+        }
 
     /** The connected glasses' device ID; null without a connection or before their DeviceInfo. */
     val deviceId: String? get() = session?.takeIf { it.status != InputStatus.DISCONNECTED }?.deviceId
@@ -248,7 +311,7 @@ class CaptureCoordinator(
 
     // Guarded by lock, which is held while the scene is sent so scenes arrive in order.
     private val lock = Any()
-    private var phase = Phase.READY
+    @Volatile private var phase = Phase.READY // written holding lock; canSendToGlasses reads it without
     private var pathPoints = FloatArray(INITIAL_PATH_FLOATS)
     private var pathFloats = 0
     private var path = FloatArray(0) // the copy in the latest scene
@@ -276,6 +339,7 @@ class CaptureCoordinator(
         controller.inputChanged(status)
         listener.onInputStatus(status, current?.noPosesForMs ?: 0L)
         if (logging.stoppedForStorage) controller.loggingStopped()
+        sender.tick()
     }
 
     /**
@@ -293,6 +357,7 @@ class CaptureCoordinator(
                 logging.event(CaptureLogging.PHASE, phase.name)
                 when (phase) {
                     Phase.READY -> {
+                        closeViewer()
                         // Back from a capture whose camera didn't start; after Stop the run is already over.
                         glasses.stop()
                         finishLog(capture = capture)
@@ -303,6 +368,8 @@ class CaptureCoordinator(
                         currentPose = null
                     }
                     Phase.CAPTURING -> if (previous == Phase.READY) {
+                        // Before StartCapture can go out (New capture has closed it already).
+                        closeViewer()
                         val runId = GlassesSession.newRunId(wallClock())
                         val s = settings()
                         // The log opens before StartCapture goes out, so the glasses' first answers are in it,
@@ -371,6 +438,8 @@ class CaptureCoordinator(
      * no deadline: once it returns, nothing uses the depth model. Don't call it on the main thread.
      */
     override fun close() {
+        // A send being prepared is dropped when its model is ready.
+        sendGeneration.incrementAndGet()
         val last = synchronized(lock) {
             if (teardown.isShutdown) return
             val last = capture
@@ -384,6 +453,7 @@ class CaptureCoordinator(
         link.close()
         trackers.close()
         logging.close()
+        closeViews()
         try {
             while (!teardown.awaitTermination(CLOSE_WARNING_S, TimeUnit.SECONDS)) {
                 Log.w(TAG, "Still waiting for a capture's keyframe in progress")
@@ -404,10 +474,36 @@ class CaptureCoordinator(
 
     override fun onDecoderError(reason: String) = logging.event(CaptureLogging.DECODER_ERROR, reason)
 
-    /** The connection's downlink goes to [glasses] through [link], which resends an active run and starts the pings. */
-    override fun onDownlinkOpened(downlink: Downlink) = link.onDownlinkOpened(downlink)
+    /**
+     * The connection's downlink goes to [glasses] through [link], which resends an active run and starts
+     * the pings. A send that failed because the last connection dropped is cleared on the main thread.
+     */
+    override fun onDownlinkOpened(downlink: Downlink) {
+        link.onDownlinkOpened(downlink)
+        mainThread.execute(::clearDisconnectFailure)
+    }
 
-    override fun onDownlinkClosed(downlink: Downlink) = link.onDownlinkClosed(downlink)
+    /**
+     * Main thread: a new connection ends a send that failed because the last one dropped. The glasses
+     * may still show its model or failure screen, so they are told to close it, and the send line clears.
+     */
+    private fun clearDisconnectFailure() {
+        val failed = sendState as? SendState.Failed ?: return
+        if (failed.reason != GLASSES_DISCONNECTED || preparing) return
+        // CloseViewer for the old transfer, if the sender still holds it; its log has ended already.
+        sender.close(link.downlink)
+        // Also covers the Failed that startSend shows without the sender.
+        showSendState(SendState.Idle)
+    }
+
+    /** The end of the current connection fails a send that is under way or shown. */
+    override fun onDownlinkClosed(downlink: Downlink) {
+        if (link.onDownlinkClosed(downlink)) mainThread.execute { sender.onDisconnected() }
+    }
+
+    override fun onModelStatus(s: StreamMessage.ModelStatus) = mainThread.execute { sender.onStatus(s) }
+
+    override fun onViewerStats(s: StreamMessage.ViewerStats) = mainThread.execute { sender.onViewerStats(s) }
 
     override fun onRawMessage(m: StreamMessage, phoneRecvNs: Long) {
         link.onUplink(m)
@@ -421,6 +517,7 @@ class CaptureCoordinator(
     override fun onClockSample(s: ClockSample) {
         link.onClockSample(s)
         logging.onClockSample(s)
+        view?.clockSample(s)
     }
 
     /**
@@ -608,6 +705,130 @@ class CaptureCoordinator(
         )
     }
 
+    /**
+     * Done's Send to glasses, on the main thread; does nothing unless [canSendToGlasses]. The send line
+     * shows 0% at once, while the model is thinned and encoded off the main thread (up to a dozen passes
+     * over the volume); then it goes out under a new transfer ID, replacing any model the glasses show.
+     */
+    fun sendModelToGlasses() {
+        if (!canSendToGlasses) return
+        val c = capture ?: return
+        val generation = sendGeneration.incrementAndGet()
+        // The tap, for the send's transfer time; and the settings this send is made with, logging included: read once.
+        val tapNs = nanoClock()
+        val used = settings()
+        val maxPoints = used.pointsToGlasses
+        showSendState(SendState.Sending(0, null))
+        preparing = true
+        thread(name = "model-prepare") {
+            val prepared = runCatching { c.modelForGlasses(maxPoints) }
+            if (generation == sendGeneration.get()) mainThread.execute { startSend(generation, prepared, used, tapNs) }
+        }
+    }
+
+    /** Done's Close on glasses, on the main thread: the glasses drop the model. */
+    fun closeOnGlasses() = closeViewer()
+
+    /**
+     * Main thread: sends the [prepared] model made with [used] after the tap at [tapNs], unless its send has
+     * been cancelled since ([generation]).
+     */
+    private fun startSend(generation: Int, prepared: Result<GlassesModel>, used: ReconSettings, tapNs: Long) {
+        if (generation != sendGeneration.get()) return
+        preparing = false
+        val m = prepared.getOrElse { e ->
+            Log.e(TAG, "Couldn't prepare the model for the glasses", e)
+            showSendState(SendState.Failed(if (e is OutOfMemoryError) ModelSaver.OUT_OF_MEMORY else e.message ?: e.javaClass.simpleName))
+            return
+        }
+        val downlink = link.downlink
+        if (downlink == null || !glassesConnected) {
+            showSendState(SendState.Failed(GLASSES_DISCONNECTED))
+            return
+        }
+        val transferId = GlassesSession.newRunId(wallClock())
+        Log.i(TAG, "Sending ${m.model.pointCount} points (${m.model.payload.size} bytes) of ${m.sourceName} to the glasses as $transferId")
+        // An earlier send's log ends here: the sender drops that transfer without a word.
+        endView()
+        view = if (used.logging) openView(transferId, m, used, tapNs) else null
+        sender.start(transferId, m.model, m.up, m.front, m.sourceName, downlink)
+    }
+
+    /** Main thread: the log for the send [transferId] of [m], or null if the phone has nowhere to write it. */
+    private fun openView(transferId: String, m: GlassesModel, used: ReconSettings, tapNs: Long): ViewRecorder? {
+        val dir = logging.viewDir(transferId) ?: run {
+            Log.w(TAG, "The phone's storage isn't available: send $transferId isn't logged")
+            return null
+        }
+        val logger = ViewLogger(dir, nanoClock)
+        synchronized(viewLoggers) {
+            viewLoggers.removeAll { it.done }
+            viewLoggers += logger
+        }
+        val settingsJson = CaptureLogging.settingsJson(used).put("pointsToGlasses", used.pointsToGlasses)
+        return ViewRecorder(logger, transferId, m.sourceName, m.sourcePoints, m.model.pointCount, m.model.payload.size, settingsJson, tapNs, nanoClock)
+    }
+
+    /** Ends the log of the send under way, if it is logged and hasn't ended. */
+    private fun endView() {
+        val v = view ?: return
+        view = null
+        v.finish()
+    }
+
+    /** Ends the log of the send under way and waits for every send log to be written. Off the main thread. */
+    private fun closeViews() {
+        endView()
+        val all = synchronized(viewLoggers) { viewLoggers.toList().also { viewLoggers.clear() } }
+        all.forEach(ViewLogger::close)
+    }
+
+    /** What the sender reports goes to the send's log, if it has one; the log drops out once it has ended. */
+    private inline fun toView(report: (ViewRecorder) -> Unit) {
+        val v = view ?: return
+        report(v)
+        if (v.finished && view === v) view = null
+    }
+
+    /**
+     * Main thread (or holding lock, from [onPhaseChanged] on it): cancels a send being prepared, and closes
+     * the viewer on the glasses if a model was sent.
+     */
+    private fun closeViewer() {
+        sendGeneration.incrementAndGet()
+        preparing = false
+        sender.close(link.downlink)
+        showSendState(SendState.Idle)
+    }
+
+    /** Main thread. */
+    private fun showSendState(state: SendState) {
+        if (state == sendState) return
+        sendState = state
+        listener.onSendState(state)
+    }
+
+    /** The sender's states go to the listener (not while a new send is being prepared); its events and stats to the log. */
+    private inner class SenderEvents : ModelSender.Listener {
+        override fun onState(s: SendState) {
+            toView { it.onState(s) }
+            if (!preparing) showSendState(s)
+        }
+
+        override fun onEvent(name: String, detail: String) {
+            Log.i(TAG, "Model send: $name $detail".trimEnd())
+            toView { it.onEvent(name, detail) }
+        }
+
+        override fun onViewerStats(s: StreamMessage.ViewerStats) {
+            Log.d(TAG, "Glasses viewer: ${s.renderFps} fps, ${s.pointsDrawn} points drawn")
+            toView { it.onViewerStats(s) }
+        }
+    }
+
+    /** A model ready for the glasses: encoded, with its up and front directions, and the name it was saved under. */
+    private class GlassesModel(val model: EncodedModel, val up: Vec3, val front: Vec3, val sourceName: String, val sourcePoints: Int)
+
     /** Tells the listener, unless [c] has been discarded since, so a late result can't overwrite the new capture's state. */
     private fun setSaveState(c: Capture, state: SaveState) {
         synchronized(lock) {
@@ -692,6 +913,9 @@ class CaptureCoordinator(
         /** The tracker's up direction, once it has tracked. */
         @Volatile var trackerWorldUp: Vec3? = null
             private set
+
+        /** The up direction the model is saved and sent with: the tracker's, or else the input's at Start. */
+        private val modelUp: Vec3 get() = trackerWorldUp ?: atStart.worldUp
 
         private val selector = KeyframeSelector()
         private val trackingMonitor = TrackingMonitor()
@@ -906,6 +1130,24 @@ class CaptureCoordinator(
             }
         }
 
+        /**
+         * Once the model is final: the model thinned to at most [maxPoints] points and encoded for the
+         * glasses, read out of the volume a block at a time on each of the thinner's passes, with the up
+         * direction it is saved with and the front the first keyframe's camera looked along. Throws if the
+         * model is empty, or the volume has been closed (a New capture meanwhile).
+         */
+        fun modelForGlasses(maxPoints: Int): GlassesModel {
+            val thinned = VoxelThinner.thin({ fusion.blocksOneAtATime() }, maxPoints)
+            check(thinned.count > 0) { "the model has no points" }
+            Log.i(TAG, "Thinned the model to ${thinned.count} points for the glasses (voxel ${thinned.voxelM} m)")
+            val encoded = PointCloudCodec.encode(thinned.positions, thinned.colors, thinned.count)
+            return synchronized(lock) {
+                val up = modelUp
+                val front = ModelOrientation.front(up, keyframes.firstOrNull()?.cameraForward())
+                GlassesModel(encoded, up, front, (saveState as? SaveState.Saved)?.fileName ?: UNSAVED_MODEL, thinned.sourcePoints)
+            }
+        }
+
         /** The saver fills in the number of points it writes. */
         private fun record(): SessionRecord = synchronized(lock) {
             SessionRecord(
@@ -919,7 +1161,7 @@ class CaptureCoordinator(
                 intrinsics = intrinsics,
                 imageWidth = atStart.imageWidth,
                 imageHeight = atStart.imageHeight,
-                worldUp = trackerWorldUp ?: atStart.worldUp,
+                worldUp = modelUp,
                 keyframes = keyframes.toList(),
                 skippedCandidates = pipeline.skippedCount,
                 points = 0,
@@ -937,6 +1179,11 @@ class CaptureCoordinator(
 
         /** The model's source when the input didn't say. */
         const val UNKNOWN_SOURCE = "unknown"
+
+        /** The source name sent with a model that isn't saved. */
+        const val UNSAVED_MODEL = "unsaved model"
+
+        const val GLASSES_DISCONNECTED = SendState.Failed.GLASSES_DISCONNECTED
 
         const val PATH_STEP_M = 0.02
 

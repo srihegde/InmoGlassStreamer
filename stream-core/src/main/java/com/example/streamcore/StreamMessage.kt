@@ -134,6 +134,98 @@ sealed class StreamMessage {
     /** Phone to glasses: answer with a [ClockPong] carrying the same [pingId] and [phoneSendNs]. */
     data class ClockPing(val pingId: Int, val phoneSendNs: Long) : StreamMessage()
 
+    /**
+     * Phone to glasses: a point-cloud model [transferId] is coming, of [pointCount] points in
+     * [payloadBytes] bytes, laid out as [encoding] says. Positions lie inside the box from [boxMin] to
+     * [boxMax] (x, y, z); [up] and [front] are unit vectors giving the model's own up and the direction
+     * its front faces. [sourceName] is the model's file name. Each vector has exactly three components.
+     */
+    class ModelHeader(
+        val transferId: String,
+        val pointCount: Int,
+        val payloadBytes: Int,
+        val boxMin: FloatArray,
+        val boxMax: FloatArray,
+        val up: FloatArray,
+        val front: FloatArray,
+        val encoding: Int,
+        val sourceName: String,
+    ) : StreamMessage() {
+        init {
+            require(boxMin.size == 3) { "boxMin has ${boxMin.size} components, expected 3" }
+            require(boxMax.size == 3) { "boxMax has ${boxMax.size} components, expected 3" }
+            require(up.size == 3) { "up has ${up.size} components, expected 3" }
+            require(front.size == 3) { "front has ${front.size} components, expected 3" }
+        }
+
+        override fun equals(other: Any?) =
+            other is ModelHeader &&
+                transferId == other.transferId &&
+                pointCount == other.pointCount &&
+                payloadBytes == other.payloadBytes &&
+                boxMin.contentEquals(other.boxMin) &&
+                boxMax.contentEquals(other.boxMax) &&
+                up.contentEquals(other.up) &&
+                front.contentEquals(other.front) &&
+                encoding == other.encoding &&
+                sourceName == other.sourceName
+
+        override fun hashCode(): Int {
+            var result = transferId.hashCode()
+            result = 31 * result + pointCount
+            result = 31 * result + payloadBytes
+            result = 31 * result + boxMin.contentHashCode()
+            result = 31 * result + boxMax.contentHashCode()
+            result = 31 * result + up.contentHashCode()
+            result = 31 * result + front.contentHashCode()
+            result = 31 * result + encoding
+            result = 31 * result + sourceName.hashCode()
+            return result
+        }
+
+        override fun toString() =
+            "ModelHeader($transferId, $pointCount points, $payloadBytes bytes, encoding=$encoding, $sourceName)"
+    }
+
+    /** Phone to glasses: the bytes of model [transferId] from payload offset [offset], at most [StreamProtocol.MODEL_CHUNK_BYTES]. */
+    class ModelChunk(val transferId: String, val offset: Int, val data: ByteArray) : StreamMessage() {
+        override fun equals(other: Any?) =
+            other is ModelChunk &&
+                transferId == other.transferId &&
+                offset == other.offset &&
+                data.contentEquals(other.data)
+
+        override fun hashCode() = 31 * (31 * transferId.hashCode() + offset) + data.contentHashCode()
+        override fun toString() = "ModelChunk($transferId, offset=$offset, ${data.size} bytes)"
+    }
+
+    /** Phone to glasses: model [transferId] is fully sent; [crc32] is the unsigned CRC-32 of its whole payload. */
+    data class ModelEnd(val transferId: String, val crc32: Long) : StreamMessage()
+
+    /** Phone to glasses: close the viewer showing model [transferId]. */
+    data class CloseViewer(val transferId: String) : StreamMessage()
+
+    /**
+     * Glasses to phone: how model [transferId] is doing, at [glassesNs] on the glasses' elapsed-realtime
+     * clock. [bytes] is the payload bytes received so far (acknowledging chunks while RECEIVING), and
+     * [reason] says why for FAILED and is otherwise usually empty.
+     */
+    data class ModelStatus(
+        val transferId: String,
+        val state: ModelState,
+        val bytes: Int,
+        val glassesNs: Long,
+        val reason: String,
+    ) : StreamMessage()
+
+    /** Glasses to phone: once a second while model [transferId] is shown, the render rate and points drawn. */
+    data class ViewerStats(
+        val transferId: String,
+        val glassesNs: Long,
+        val renderFps: Float,
+        val pointsDrawn: Int,
+    ) : StreamMessage()
+
     internal companion object {
         const val TYPE_CONFIG = 1
         const val TYPE_CODEC_CONFIG = 2
@@ -148,11 +240,17 @@ sealed class StreamMessage {
         const val TYPE_CLOCK_PONG = 11
         const val TYPE_CAPTURE_STATUS = 12
         const val TYPE_CALIBRATION_INFO = 13
+        const val TYPE_MODEL_STATUS = 14
+        const val TYPE_VIEWER_STATS = 15
         const val TYPE_START_CAPTURE = 20
         const val TYPE_PAUSE_CAPTURE = 21
         const val TYPE_RESUME_CAPTURE = 22
         const val TYPE_STOP_CAPTURE = 23
         const val TYPE_CLOCK_PING = 24
+        const val TYPE_MODEL_HEADER = 25
+        const val TYPE_MODEL_CHUNK = 26
+        const val TYPE_MODEL_END = 27
+        const val TYPE_CLOSE_VIEWER = 28
 
         /** Protocol version (1 byte), then width, height and rotation (4 bytes each). */
         const val CONFIG_PAYLOAD_BYTES = 13
@@ -208,6 +306,38 @@ sealed class StreamMessage {
 
         /** Width and height (2 bytes each), fps (1), bitrate and keyframe interval (4 each), IMU rate (2). */
         const val START_SETTINGS_BYTES = 15
+
+        /**
+         * What follows a [ModelHeader]'s transfer id: point count and payload size (4 bytes each), the
+         * four vectors (12 floats), then the encoding (1 byte). The source name follows as a string.
+         */
+        const val MODEL_HEADER_FIXED_BYTES = 57
+
+        /** The offset (4 bytes) between a [ModelChunk]'s transfer id and its data. */
+        const val MODEL_CHUNK_HEADER_BYTES = 4
+
+        /** The CRC-32 as an unsigned 32-bit value. */
+        const val MODEL_END_CRC_BYTES = 4
+
+        /** Bytes so far (4), the glasses timestamp (8): what follows a [ModelStatus]'s state byte and transfer id, ahead of its reason. */
+        const val MODEL_STATUS_FIXED_BYTES = 12
+
+        /** Timestamp (8 bytes), fps (4), points drawn (4): what follows a [ViewerStats]'s transfer id. */
+        const val VIEWER_STATS_FIXED_BYTES = 16
+
+        const val MAX_MODEL_CHUNK_BYTES = StreamProtocol.MODEL_CHUNK_BYTES
+        const val MAX_MODEL_POINTS = StreamProtocol.MAX_MODEL_POINTS
+        const val MAX_U32 = 0xFFFF_FFFFL
+
+        /** The length of [components] as a vector. */
+        fun lengthOf(vararg components: Float): Double =
+            kotlin.math.sqrt(components.sumOf { it.toDouble() * it })
+
+        /** Whether [components] have length 1 within [NORM_TOLERANCE]. */
+        fun isUnitLength(vararg components: Float): Boolean {
+            val norm = lengthOf(*components)
+            return norm >= 1 - NORM_TOLERANCE && norm <= 1 + NORM_TOLERANCE
+        }
 
         const val MAX_U8 = 0xFF
         const val MAX_U16 = 0xFFFF
@@ -278,5 +408,21 @@ enum class CaptureState(val wire: Int) {
     companion object {
         /** The state with this wire value, or null if there is none. */
         fun fromWire(wire: Int): CaptureState? = values().firstOrNull { it.wire == wire }
+    }
+}
+
+/** Where a model transfer or its viewer has got to on the glasses; [wire] is its byte on the wire. */
+enum class ModelState(val wire: Int) {
+    RECEIVING(1),
+    RECEIVED(2),
+    PLACING(3),
+    PLACED(4),
+    TRACKING_LOST(5),
+    FAILED(6),
+    CLOSED(7);
+
+    companion object {
+        /** The state with this wire value, or null if there is none. */
+        fun fromWire(wire: Int): ModelState? = values().firstOrNull { it.wire == wire }
     }
 }

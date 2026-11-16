@@ -21,6 +21,18 @@ object StreamProtocol {
     /** Longest [StreamMessage.CaptureStatus] message, in UTF-8 bytes. */
     const val MAX_STATUS_MESSAGE_BYTES = 256
 
+    /** Most bytes of model data one [StreamMessage.ModelChunk] may carry. */
+    const val MODEL_CHUNK_BYTES = 16384
+
+    /** Chunks the phone keeps in flight before it waits for the glasses to acknowledge some. */
+    const val MODEL_WINDOW_CHUNKS = 8
+
+    /** Most points one [StreamMessage.ModelHeader] may announce. */
+    const val MAX_MODEL_POINTS = 200_000
+
+    /** The model payload layout: 16-bit positions inside the bounding box, then 8-bit RGB. */
+    const val MODEL_ENCODING_QUANTIZED = 1
+
     // Encoder settings, sized for Bluetooth Classic's roughly 1-2 Mbps. Tune them here only.
     const val TARGET_WIDTH = 320
     const val TARGET_HEIGHT = 240

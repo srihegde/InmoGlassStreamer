@@ -119,6 +119,9 @@ class CaptureLogging(
     @Volatile var lastRunName: String? = null
         private set
 
+    /** The folder for the send [transferId] (`views/<transferId>/`, beside `runs/`), or null if the phone's storage isn't available. */
+    fun viewDir(transferId: String): File? = root()?.let { RunFiles.viewDir(it, transferId) }
+
     /** Whether a run is being logged. */
     val active: Boolean get() = current != null
 
@@ -421,28 +424,6 @@ class CaptureLogging(
         .put("orbSlam3Commit", ORB_SLAM3_COMMIT)
         .put("utilization", UTILIZATION_NOTES)
 
-    private fun settingsJson(s: ReconSettings): JSONObject = JSONObject()
-        .put("input", s.input.name)
-        .put("trackingMode", s.trackingMode.name)
-        .put("roomSize", s.roomSize.name)
-        .put("voxelSizeM", exact(s.voxelSizeM))
-        .put("maxDepthM", exact(s.maxDepthM))
-        .put("voxelOverrideM", s.voxelOverrideM?.let(::exact) ?: JSONObject.NULL)
-        .put("depthRangeOverrideM", s.depthRangeOverrideM?.let(::exact) ?: JSONObject.NULL)
-        .put("processor", s.processor.name)
-        .put("saveEachModel", s.saveEachModel)
-        .put("logging", s.logging)
-        .put(
-            "stream",
-            JSONObject()
-                .put("width", s.stream.width)
-                .put("height", s.stream.height)
-                .put("fps", s.stream.fps)
-                .put("bitrateBps", s.stream.bitrateBps)
-                .put("keyframeIntervalMs", s.stream.keyframeIntervalMs)
-                .put("imuRateHz", s.stream.imuRateHz),
-        )
-
     /** The calibration in use, with the keys of the calibration files (tools/replay/calibration_json.py). */
     private fun calibrationJson(c: Calibration): JSONObject {
         val keys = if (c.distortionModel == Calibration.RADTAN) listOf("k1", "k2", "p1", "p2", "k3") else listOf("k1", "k2", "k3", "k4")
@@ -513,6 +494,29 @@ class CaptureLogging(
                 .put("gpu", "busy percentage where an app can read it, otherwise unavailable")
                 .put("cpuTotal", "unavailable: apps can't read /proc/stat")
                 .put("npu", "unavailable: Android exposes no NPU load to apps")
+
+        /** [s] as run.json, and a send's view.json, records them. */
+        fun settingsJson(s: ReconSettings): JSONObject = JSONObject()
+            .put("input", s.input.name)
+            .put("trackingMode", s.trackingMode.name)
+            .put("roomSize", s.roomSize.name)
+            .put("voxelSizeM", exact(s.voxelSizeM))
+            .put("maxDepthM", exact(s.maxDepthM))
+            .put("voxelOverrideM", s.voxelOverrideM?.let(::exact) ?: JSONObject.NULL)
+            .put("depthRangeOverrideM", s.depthRangeOverrideM?.let(::exact) ?: JSONObject.NULL)
+            .put("processor", s.processor.name)
+            .put("saveEachModel", s.saveEachModel)
+            .put("logging", s.logging)
+            .put(
+                "stream",
+                JSONObject()
+                    .put("width", s.stream.width)
+                    .put("height", s.stream.height)
+                    .put("fps", s.stream.fps)
+                    .put("bitrateBps", s.stream.bitrateBps)
+                    .put("keyframeIntervalMs", s.stream.keyframeIntervalMs)
+                    .put("imuRateHz", s.stream.imuRateHz),
+            )
 
         private fun StreamMessage.isSetUp() =
             this is StreamMessage.Config || this is StreamMessage.CodecConfig || this is StreamMessage.CameraIntrinsics ||

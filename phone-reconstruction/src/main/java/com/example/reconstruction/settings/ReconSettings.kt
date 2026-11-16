@@ -19,7 +19,8 @@ enum class RoomPreset(val voxelSizeM: Float, val maxDepthM: Float) {
  * [stream] is how the glasses capture and encode, and [logging] says whether a run keeps its log files.
  * [input] is what the phone listens to: the Mac's replay over USB, or the glasses over Bluetooth.
  * [trackingMode] is what the phone's tracker tracks with: the camera only, its metric scale from the depth
- * model (the default), or the camera and the IMU.
+ * model (the default), or the camera and the IMU. [pointsToGlasses] is the most points a model is thinned
+ * to before Done sends it to the glasses, one of [POINTS_TO_GLASSES_CHOICES].
  */
 data class ReconSettings(
     val roomSize: RoomPreset = RoomPreset.CLASSROOM,
@@ -31,6 +32,7 @@ data class ReconSettings(
     val logging: Boolean = false,
     val input: InputKind = InputKind.MAC,
     val trackingMode: TrackingMode = TrackingMode.CAMERA,
+    val pointsToGlasses: Int = 100_000,
 ) {
     val voxelSizeM: Float get() = voxelOverrideM ?: roomSize.voxelSizeM
 
@@ -51,5 +53,8 @@ data class ReconSettings(
 
         /** What the reconstruction may use for the model, for every preset. */
         const val MEMORY_BUDGET_BYTES = 1L shl 30
+
+        /** What Settings offers for [pointsToGlasses]. */
+        val POINTS_TO_GLASSES_CHOICES = listOf(50_000, 100_000, 200_000)
     }
 }

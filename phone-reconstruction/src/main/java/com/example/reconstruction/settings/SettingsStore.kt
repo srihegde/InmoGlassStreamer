@@ -25,8 +25,8 @@ class SharedPreferencesStore(private val prefs: SharedPreferences) : KeyValueSto
 
 /**
  * Keeps [ReconSettings] in [store]. Each stored value is checked on loading, and a missing or unusable one
- * falls back to its default. The stream settings must be among the choices the sheet offers, and the IMU
- * rate isn't stored: it is fixed.
+ * falls back to its default. The stream settings and the points sent to the glasses must be among the
+ * choices the sheet offers, and the IMU rate isn't stored: it is fixed.
  */
 class SettingsStore(private val store: KeyValueStore) {
     fun load(): ReconSettings {
@@ -41,6 +41,8 @@ class SettingsStore(private val store: KeyValueStore) {
             logging = store.getString(LOGGING)?.toBooleanStrictOrNull() ?: defaults.logging,
             input = enumOrNull<InputKind>(store.getString(INPUT)) ?: defaults.input,
             trackingMode = enumOrNull<TrackingMode>(store.getString(TRACKING_MODE)) ?: defaults.trackingMode,
+            pointsToGlasses = choiceOrNull(store.getString(POINTS_TO_GLASSES), ReconSettings.POINTS_TO_GLASSES_CHOICES)
+                ?: defaults.pointsToGlasses,
         )
     }
 
@@ -70,6 +72,7 @@ class SettingsStore(private val store: KeyValueStore) {
         store.putString(LOGGING, s.logging.toString())
         store.putString(INPUT, s.input.name)
         store.putString(TRACKING_MODE, s.trackingMode.name)
+        store.putString(POINTS_TO_GLASSES, s.pointsToGlasses.toString())
     }
 
     private inline fun <reified E : Enum<E>> enumOrNull(name: String?): E? =
@@ -101,5 +104,6 @@ class SettingsStore(private val store: KeyValueStore) {
         private const val LOGGING = "logging"
         private const val INPUT = "input"
         private const val TRACKING_MODE = "tracking_mode"
+        private const val POINTS_TO_GLASSES = "points_to_glasses"
     }
 }

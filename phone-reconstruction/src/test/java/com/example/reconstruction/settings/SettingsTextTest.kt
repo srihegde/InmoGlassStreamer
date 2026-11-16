@@ -28,6 +28,11 @@ class SettingsTextTest {
     }
 
     @Test
+    fun pointsToGlassesInThousands() {
+        assertEquals(listOf("50k", "100k", "200k"), ReconSettings.POINTS_TO_GLASSES_CHOICES.map(SettingsText::thousands))
+    }
+
+    @Test
     fun noteOnlyWithoutOverride() {
         assertEquals("set by room size", SettingsText.overrideNote(isOverride = false))
         assertNull(SettingsText.overrideNote(isOverride = true))

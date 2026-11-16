@@ -545,6 +545,311 @@ class StreamWireFormatTest {
         assertEquals(goldenP2, file.inputStream().use { readAll(it) })
     }
 
+    // ---- Model transfer and viewer status (types 25-28 downlink, 14-15 uplink) ----
+
+    private fun modelHeader(
+        transferId: String = "20261115-101500-ab12",
+        pointCount: Int = 100_000,
+        payloadBytes: Int = pointCount * 9,
+        boxMin: FloatArray = floatArrayOf(-1.5f, 0f, -2f),
+        boxMax: FloatArray = floatArrayOf(1.5f, 2.5f, 2f),
+        up: FloatArray = floatArrayOf(0f, 1f, 0f),
+        front: FloatArray = floatArrayOf(0f, 0f, 1f),
+        encoding: Int = 1,
+        sourceName: String = "office.ply",
+    ) = StreamMessage.ModelHeader(transferId, pointCount, payloadBytes, boxMin, boxMax, up, front, encoding, sourceName)
+
+    private fun assertHeaderEquals(expected: StreamMessage.ModelHeader, actual: StreamMessage?) {
+        assertTrue("expected a ModelHeader, got $actual", actual is StreamMessage.ModelHeader)
+        actual as StreamMessage.ModelHeader
+        assertEquals(expected.transferId, actual.transferId)
+        assertEquals(expected.pointCount, actual.pointCount)
+        assertEquals(expected.payloadBytes, actual.payloadBytes)
+        assertTrue(expected.boxMin.contentEquals(actual.boxMin))
+        assertTrue(expected.boxMax.contentEquals(actual.boxMax))
+        assertTrue(expected.up.contentEquals(actual.up))
+        assertTrue(expected.front.contentEquals(actual.front))
+        assertEquals(expected.encoding, actual.encoding)
+        assertEquals(expected.sourceName, actual.sourceName)
+    }
+
+    private fun headerPayload(
+        id: String = "xfer-1",
+        pointCount: Int = 10, payloadBytes: Int = 90,
+        box: List<Float> = listOf(-1f, -1f, -1f, 1f, 1f, 1f),
+        up: List<Float> = listOf(0f, 1f, 0f), front: List<Float> = listOf(0f, 0f, 1f),
+        encoding: Int = 1, sourceName: ByteArray = "m.ply".toByteArray(),
+    ): ByteArray = bytesOf {
+        write(stringPayload(id))
+        writeInt(pointCount)
+        writeInt(payloadBytes)
+        (box + up + front).forEach(::writeFloat)
+        writeByte(encoding)
+        write(stringPayload(sourceName))
+    }
+
+    private fun chunkPayload(id: String = "xfer-1", offset: Int = 0, data: ByteArray = byteArrayOf(1, 2, 3)): ByteArray =
+        bytesOf { write(stringPayload(id)); writeInt(offset); write(data) }
+
+    private fun endPayload(id: String = "xfer-1", crc: Int = 0x1234_5678): ByteArray =
+        bytesOf { write(stringPayload(id)); writeInt(crc) }
+
+    private fun modelStatusPayload(
+        state: Int = 1, id: String = "xfer-1", bytes: Int = 16384, ns: Long = 5L,
+        reason: ByteArray = ByteArray(0),
+    ): ByteArray = bytesOf {
+        writeByte(state)
+        write(stringPayload(id))
+        writeInt(bytes)
+        writeLong(ns)
+        write(stringPayload(reason))
+    }
+
+    private fun statsPayload(id: String = "xfer-1", ns: Long = 5L, fps: Float = 30f, drawn: Int = 100_000): ByteArray =
+        bytesOf { write(stringPayload(id)); writeLong(ns); writeFloat(fps); writeInt(drawn) }
+
+    @Test
+    fun roundTripModelHeader() {
+        val headers = listOf(
+            modelHeader(),
+            modelHeader(
+                transferId = "", pointCount = 1, payloadBytes = 9, sourceName = "",
+                boxMin = floatArrayOf(0f, 0f, 0f), boxMax = floatArrayOf(0f, 0f, 0f),
+                up = floatArrayOf(0f, 0f, -1f), front = floatArrayOf(1f, 0f, 0f),
+            ),
+            modelHeader(
+                transferId = "a".repeat(StreamMessage.MAX_RUN_ID_BYTES),
+                pointCount = StreamProtocol.MAX_MODEL_POINTS,
+                // 'é' is two bytes in UTF-8, so this is exactly 256 bytes.
+                sourceName = "é".repeat(StreamMessage.MAX_DESCRIPTION_BYTES / 2),
+            ),
+        )
+
+        val read = readAll(ByteArrayInputStream(encode(headers)))
+
+        assertEquals(headers.size, read.size)
+        headers.zip(read).forEach { (sent, got) -> assertHeaderEquals(sent, got) }
+    }
+
+    @Test
+    fun roundTripModelChunk() {
+        val sent = listOf(
+            StreamMessage.ModelChunk("xfer-1", 0, ByteArray(0)),
+            StreamMessage.ModelChunk("xfer-1", 16384, ByteArray(StreamProtocol.MODEL_CHUNK_BYTES) { it.toByte() }),
+            StreamMessage.ModelChunk("é", Int.MAX_VALUE, byteArrayOf(-1, 0, 7)),
+        )
+
+        val read = readAll(ByteArrayInputStream(encode(sent)))
+
+        assertEquals(sent, read)
+        assertEquals(StreamProtocol.MODEL_CHUNK_BYTES, (read[1] as StreamMessage.ModelChunk).data.size)
+    }
+
+    @Test
+    fun roundTripModelEnd() {
+        val sent = listOf(
+            StreamMessage.ModelEnd("xfer-1", 0L),
+            StreamMessage.ModelEnd("xfer-1", 0x8000_0000L),
+            StreamMessage.ModelEnd("xfer-1", 0xFFFF_FFFFL),
+        )
+
+        assertEquals(sent, readAll(ByteArrayInputStream(encode(sent))))
+    }
+
+    @Test
+    fun modelEndWritesTheCrcAsUnsigned32Bits() {
+        val bytes = encode(listOf(StreamMessage.ModelEnd("x", 0xFFFF_FFFFL)))
+
+        assertArrayEquals(rawMessage(type = 27, payload = endPayload(id = "x", crc = -1)), bytes)
+    }
+
+    @Test
+    fun roundTripCloseViewer() {
+        val sent = listOf(StreamMessage.CloseViewer("xfer-1"), StreamMessage.CloseViewer(""))
+
+        assertEquals(sent, readAll(ByteArrayInputStream(encode(sent))))
+    }
+
+    @Test
+    fun roundTripModelStatus() {
+        val sent = ModelState.values().map {
+            StreamMessage.ModelStatus("xfer-1", it, bytes = 32_768, glassesNs = Long.MAX_VALUE, reason = "state is $it")
+        } + listOf(
+            StreamMessage.ModelStatus("", ModelState.FAILED, 0, -1L, ""),
+            StreamMessage.ModelStatus(
+                "a".repeat(StreamMessage.MAX_RUN_ID_BYTES), ModelState.FAILED, Int.MAX_VALUE, 0L,
+                "é".repeat(StreamMessage.MAX_STATUS_MESSAGE_BYTES / 2),
+            ),
+        )
+
+        assertEquals(sent, readAll(ByteArrayInputStream(encode(sent))))
+    }
+
+    @Test
+    fun roundTripViewerStats() {
+        val sent = listOf(
+            StreamMessage.ViewerStats("xfer-1", 123_456_789L, 29.5f, 100_000),
+            StreamMessage.ViewerStats("", 0L, 0f, 0),
+        )
+
+        assertEquals(sent, readAll(ByteArrayInputStream(encode(sent))))
+    }
+
+    @Test
+    fun acceptsTheHandBuiltModelPayloadsTheRejectionTestsStartFrom() {
+        val bytes = rawMessage(25, headerPayload()) +
+            rawMessage(26, chunkPayload()) +
+            rawMessage(27, endPayload()) +
+            rawMessage(28, stringPayload("xfer-1")) +
+            rawMessage(14, modelStatusPayload()) +
+            rawMessage(15, statsPayload())
+
+        val read = readAll(ByteArrayInputStream(bytes))
+
+        assertEquals(6, read.size)
+        assertEquals(StreamMessage.ModelChunk("xfer-1", 0, byteArrayOf(1, 2, 3)), read[1])
+        assertEquals(StreamMessage.ModelEnd("xfer-1", 0x1234_5678L), read[2])
+        assertEquals(StreamMessage.CloseViewer("xfer-1"), read[3])
+        assertEquals(StreamMessage.ModelStatus("xfer-1", ModelState.RECEIVING, 16384, 5L, ""), read[4])
+        assertEquals(StreamMessage.ViewerStats("xfer-1", 5L, 30f, 100_000), read[5])
+    }
+
+    @Test
+    fun modelChunkOverMaxIsRejected() {
+        val data = ByteArray(StreamProtocol.MODEL_CHUNK_BYTES + 1)
+        val bytes = ByteArrayOutputStream()
+
+        val error = runCatching { StreamWriter(bytes).write(StreamMessage.ModelChunk("xfer-1", 0, data)) }.exceptionOrNull()
+
+        assertTrue("expected IllegalArgumentException, got $error", error is IllegalArgumentException)
+        assertEquals(0, bytes.size())
+        assertRejected(rawMessage(type = 26, payload = chunkPayload(data = data)))
+    }
+
+    @Test
+    fun modelHeaderNonUnitUpIsRejected() {
+        val badUp = floatArrayOf(0f, 2f, 0f)
+        val bytes = ByteArrayOutputStream()
+
+        val error = runCatching { StreamWriter(bytes).write(modelHeader(up = badUp)) }.exceptionOrNull()
+
+        assertTrue("expected IllegalArgumentException, got $error", error is IllegalArgumentException)
+        assertEquals(0, bytes.size())
+        assertRejected(rawMessage(type = 25, payload = headerPayload(up = listOf(0f, 2f, 0f))))
+        assertRejected(rawMessage(type = 25, payload = headerPayload(front = listOf(0f, 0f, 0f))))
+    }
+
+    @Test
+    fun modelStatusUnknownStateIsRejected() {
+        assertRejected(rawMessage(type = 14, payload = modelStatusPayload(state = 0)))
+        assertRejected(rawMessage(type = 14, payload = modelStatusPayload(state = 8)))
+        assertEquals(null, ModelState.fromWire(99))
+    }
+
+    @Test
+    fun pointCountOverMaxIsRejected() {
+        val over = StreamProtocol.MAX_MODEL_POINTS + 1
+        val bytes = ByteArrayOutputStream()
+
+        val error = runCatching {
+            StreamWriter(bytes).write(modelHeader(pointCount = over, payloadBytes = over * 9))
+        }.exceptionOrNull()
+
+        assertTrue("expected IllegalArgumentException, got $error", error is IllegalArgumentException)
+        assertEquals(0, bytes.size())
+        assertRejected(rawMessage(type = 25, payload = headerPayload(pointCount = over, payloadBytes = over * 9)))
+    }
+
+    @Test
+    fun oldReaderSkipsNewTypes() {
+        // The current reader can't have type 26 removed, so this shows the mechanism an older reader
+        // relies on: a frame of a type it doesn't know (99 here), laid out as a ModelChunk, is skipped
+        // whole and the Config behind it is returned.
+        val config = StreamMessage.Config(width = 640, height = 480, rotationDegrees = 0)
+        val chunk = encode(listOf(StreamMessage.ModelChunk("xfer-1", 0, ByteArray(1000) { it.toByte() })))
+        assertEquals(26, chunk[0].toInt())
+        val unknownTypeChunk = chunk.copyOf().also { it[0] = 99 }
+        val reader = StreamReader(ByteArrayInputStream(unknownTypeChunk + encode(listOf(config))))
+
+        assertEquals(config, reader.read())
+        assertNull(reader.read())
+    }
+
+    @Test
+    fun rejectsMalformedModelMessages() {
+        // Header: wrong encoding, non-positive or over-max counts, non-finite or inverted box, trailing bytes.
+        assertRejected(rawMessage(25, headerPayload(encoding = 2)))
+        assertRejected(rawMessage(25, headerPayload(pointCount = 0, payloadBytes = 0)))
+        assertRejected(rawMessage(25, headerPayload(pointCount = -1)))
+        assertRejected(rawMessage(25, headerPayload(payloadBytes = 0)))
+        assertRejected(rawMessage(25, headerPayload(box = listOf(Float.NaN, 0f, 0f, 1f, 1f, 1f))))
+        assertRejected(rawMessage(25, headerPayload(box = listOf(2f, 0f, 0f, 1f, 1f, 1f))))
+        assertRejected(rawMessage(25, headerPayload(up = listOf(Float.NaN, 1f, 0f))))
+        assertRejected(rawMessage(25, headerPayload(id = "a".repeat(StreamMessage.MAX_RUN_ID_BYTES + 1))))
+        assertRejected(rawMessage(25, headerPayload(sourceName = ByteArray(StreamMessage.MAX_DESCRIPTION_BYTES + 1))))
+        assertRejected(rawMessage(25, headerPayload() + byteArrayOf(0)))
+        assertRejected(rawMessage(25, headerPayload().copyOf(20)))
+        // Chunk: negative offset, no offset.
+        assertRejected(rawMessage(26, chunkPayload(offset = -1)))
+        assertRejected(rawMessage(26, stringPayload("xfer-1")))
+        // End: wrong size.
+        assertRejected(rawMessage(27, endPayload() + byteArrayOf(0)))
+        assertRejected(rawMessage(27, stringPayload("xfer-1")))
+        // Close: trailing bytes, over-long id.
+        assertRejected(rawMessage(28, stringPayload("x") + byteArrayOf(0)))
+        assertRejected(rawMessage(28, stringPayload("a".repeat(StreamMessage.MAX_RUN_ID_BYTES + 1))))
+        // Status: negative bytes, over-long reason, trailing bytes.
+        assertRejected(rawMessage(14, modelStatusPayload(bytes = -1)))
+        assertRejected(rawMessage(14, modelStatusPayload(reason = ByteArray(StreamMessage.MAX_STATUS_MESSAGE_BYTES + 1))))
+        assertRejected(rawMessage(14, modelStatusPayload() + byteArrayOf(0)))
+        // Stats: non-finite or negative fps, negative points, wrong size.
+        assertRejected(rawMessage(15, statsPayload(fps = Float.NaN)))
+        assertRejected(rawMessage(15, statsPayload(fps = -1f)))
+        assertRejected(rawMessage(15, statsPayload(drawn = -1)))
+        assertRejected(rawMessage(15, statsPayload() + byteArrayOf(0)))
+    }
+
+    @Test
+    fun writerRefusesModelMessagesTheReaderWouldReject() {
+        val tooLongId = "a".repeat(StreamMessage.MAX_RUN_ID_BYTES + 1)
+        val refused = listOf<StreamMessage>(
+            modelHeader(encoding = 2),
+            modelHeader(pointCount = 0, payloadBytes = 0),
+            modelHeader(payloadBytes = 0),
+            modelHeader(transferId = tooLongId),
+            modelHeader(sourceName = "a".repeat(StreamMessage.MAX_DESCRIPTION_BYTES + 1)),
+            modelHeader(boxMin = floatArrayOf(Float.NaN, 0f, 0f)),
+            modelHeader(boxMin = floatArrayOf(2f, 0f, 0f), boxMax = floatArrayOf(1f, 1f, 1f)),
+            modelHeader(front = floatArrayOf(0f, 0f, 0.5f)),
+            StreamMessage.ModelChunk(tooLongId, 0, ByteArray(1)),
+            StreamMessage.ModelChunk("xfer-1", -1, ByteArray(1)),
+            StreamMessage.ModelEnd(tooLongId, 0L),
+            StreamMessage.ModelEnd("xfer-1", -1L),
+            StreamMessage.ModelEnd("xfer-1", 0x1_0000_0000L),
+            StreamMessage.CloseViewer(tooLongId),
+            StreamMessage.ModelStatus(tooLongId, ModelState.RECEIVING, 0, 0L, ""),
+            StreamMessage.ModelStatus("xfer-1", ModelState.RECEIVING, -1, 0L, ""),
+            StreamMessage.ModelStatus("xfer-1", ModelState.FAILED, 0, 0L, "a".repeat(StreamMessage.MAX_STATUS_MESSAGE_BYTES + 1)),
+            StreamMessage.ViewerStats(tooLongId, 0L, 30f, 0),
+            StreamMessage.ViewerStats("xfer-1", 0L, Float.NaN, 0),
+            StreamMessage.ViewerStats("xfer-1", 0L, -1f, 0),
+            StreamMessage.ViewerStats("xfer-1", 0L, 30f, -1),
+        )
+
+        for (message in refused) {
+            val bytes = ByteArrayOutputStream()
+            val error = runCatching { StreamWriter(bytes).write(message) }.exceptionOrNull()
+
+            assertTrue("expected IllegalArgumentException for $message, got $error", error is IllegalArgumentException)
+            assertEquals("wrote bytes for $message", 0, bytes.size())
+        }
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun modelHeaderVectorsMustHaveThreeComponents() {
+        modelHeader(up = floatArrayOf(0f, 1f))
+    }
+
     private fun encode(messages: List<StreamMessage>): ByteArray {
         val bytes = ByteArrayOutputStream()
         val writer = StreamWriter(bytes)

@@ -63,6 +63,12 @@ interface InputListener {
 
     fun onCalibrationInfo(c: StreamMessage.CalibrationInfo) {}
 
+    /** How a model sent to the glasses is doing there. */
+    fun onModelStatus(s: StreamMessage.ModelStatus) {}
+
+    /** The glasses' render stats while they show a model. */
+    fun onViewerStats(s: StreamMessage.ViewerStats) {}
+
     /** Every message, before anything else is done with it, with the phone time ([nanoClock][StreamSession]) it arrived. */
     fun onRawMessage(m: StreamMessage, phoneRecvNs: Long) {}
 
@@ -203,9 +209,14 @@ class StreamSession(
                 }
                 listener.onCalibrationInfo(message)
             }
-            // Messages for the glasses (Start, Pause, Resume, Stop, ClockPing) have no business here.
+            is StreamMessage.ModelStatus -> listener.onModelStatus(message)
+            is StreamMessage.ViewerStats -> listener.onViewerStats(message)
+            // Messages for the glasses (Start, Pause, Resume, Stop, ClockPing, the model and CloseViewer)
+            // have no business here.
             is StreamMessage.StartCapture, is StreamMessage.PauseCapture, is StreamMessage.ResumeCapture,
-            is StreamMessage.StopCapture, is StreamMessage.ClockPing -> Unit
+            is StreamMessage.StopCapture, is StreamMessage.ClockPing,
+            is StreamMessage.ModelHeader, is StreamMessage.ModelChunk, is StreamMessage.ModelEnd,
+            is StreamMessage.CloseViewer -> Unit
         }
     }
 

@@ -11,6 +11,7 @@ constraintlayout = "2.1.4"
 litert = "2.3.0"
 opencv = "4.14.0"
 orgJson = "20260814"
+inmoArsdk = "0.0.1"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -26,6 +27,7 @@ litert-gpu = { group = "com.google.ai.edge.litert", name = "litert-gpu", version
 litert-npu-google-tensor = { group = "com.google.ai.edge.litert", name = "litert-npu-runtime-google-tensor", version.ref = "litert" }
 opencv = { group = "org.opencv", name = "opencv", version.ref = "opencv" }
 org-json = { group = "org.json", name = "json", version.ref = "orgJson" }
+inmo-arsdk = { group = "com.inmo", name = "inmo_arsdk", version.ref = "inmoArsdk" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

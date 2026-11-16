@@ -178,7 +178,7 @@
                     android:visibility="gone"
                     app:backgroundTint="@color/status_capturing" />
 
-                <!-- Greyed out until the glasses can show a model (project 3). -->
+                <!-- Greyed out, reading "Glasses not connected", unless the glasses can take the model. -->
                 <Button
                     android:id="@+id/send_button"
                     style="@style/Widget.RoomReconstruction.Button"
@@ -203,6 +203,37 @@
                     android:id="@+id/retry_button"
                     style="@style/Widget.RoomReconstruction.Button"
                     android:text="@string/retry"
+                    android:visibility="gone" />
+            </LinearLayout>
+
+            <!-- In Done, under the buttons: how sending the model to the glasses is going, and what they report. -->
+            <LinearLayout
+                android:id="@+id/send_row"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:visibility="gone">
+
+                <TextView
+                    android:id="@+id/send_status"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="13sp"
+                    tools:text="On glasses · 100,000 points · sent in 9.4 s" />
+
+                <Button
+                    android:id="@+id/close_on_glasses_button"
+                    style="@style/Widget.RoomReconstruction.Button"
+                    android:layout_width="wrap_content"
+                    android:layout_weight="0"
+                    android:layout_marginStart="8dp"
+                    android:paddingStart="16dp"
+                    android:paddingEnd="16dp"
+                    android:text="@string/close_on_glasses"
                     android:visibility="gone" />
             </LinearLayout>
         </LinearLayout>

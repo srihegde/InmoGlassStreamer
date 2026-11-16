@@ -12,6 +12,15 @@ from streamwire import (
     CAPTURE_STARTING,
     IMU_ACCEL,
     IMU_GYRO,
+    MAX_MODEL_POINTS,
+    MODEL_CHUNK_BYTES,
+    MODEL_CLOSED,
+    MODEL_FAILED,
+    MODEL_PLACED,
+    MODEL_PLACING,
+    MODEL_RECEIVED,
+    MODEL_RECEIVING,
+    MODEL_TRACKING_LOST,
     TRACKING_GOOD,
     TRACKING_LIMITED,
     TRACKING_LOST,
@@ -19,6 +28,7 @@ from streamwire import (
     CameraIntrinsics,
     CameraPose,
     CaptureStatus,
+    CloseViewer,
     ClockPing,
     ClockPong,
     CodecConfig,
@@ -29,12 +39,17 @@ from streamwire import (
     GlassesStats,
     ImuBatch,
     ImuSample,
+    ModelChunk,
+    ModelEnd,
+    ModelHeader,
+    ModelStatus,
     PauseCapture,
     ResumeCapture,
     SessionInfo,
     StartCapture,
     StopCapture,
     StreamSettings,
+    ViewerStats,
     encode,
     read_messages,
 )
@@ -93,6 +108,13 @@ def as_f32(msg):
         return SessionInfo(f32s(msg.up), msg.description)
     if isinstance(msg, ImuBatch):
         return ImuBatch([ImuSample(m.kind, m.timestamp_ns, *f32s((m.x, m.y, m.z))) for m in msg.samples])
+    if isinstance(msg, ModelHeader):
+        return ModelHeader(
+            msg.transfer_id, msg.point_count, msg.payload_bytes, f32s(msg.box_min), f32s(msg.box_max),
+            f32s(msg.up), f32s(msg.front), msg.encoding, msg.source_name,
+        )
+    if isinstance(msg, ViewerStats):
+        return ViewerStats(msg.transfer_id, msg.glasses_ns, f32(msg.render_fps), msg.points_drawn)
     return msg
 
 
@@ -472,6 +494,222 @@ def test_encoder_refuses_new_messages_that_do_not_fit_their_fields():
         FrameTiming(0, 0, 0, 0, 0, 0, 0, 0, -1, False),
         ClockPong(-1, 0, 0, 0),
         ClockPing(2**32, 0),
+    ]
+
+    for msg in refused:
+        with pytest.raises(ValueError):
+            encode(msg)
+
+
+# ---- Model transfer and viewer status (types 25-28 downlink, 14-15 uplink) ----
+
+
+def model_header(**overrides):
+    fields = dict(
+        transfer_id="20261115-101500-ab12", point_count=100_000, payload_bytes=900_000,
+        box_min=(-1.5, 0.0, -2.0), box_max=(1.5, 2.5, 2.0), up=(0.0, 1.0, 0.0), front=(0.0, 0.0, 1.0),
+        encoding=1, source_name="office.ply",
+    )
+    fields.update(overrides)
+    return ModelHeader(**fields)
+
+
+def header_payload(
+    transfer_id=b"xfer-1", point_count=10, payload_bytes=90,
+    box=(-1.0, -1.0, -1.0, 1.0, 1.0, 1.0), up=(0.0, 1.0, 0.0), front=(0.0, 0.0, 1.0),
+    encoding=1, source_name=b"m.ply",
+):
+    return (
+        string_payload(transfer_id)
+        + struct.pack(">ii12fB", point_count, payload_bytes, *box, *up, *front, encoding)
+        + string_payload(source_name)
+    )
+
+
+def chunk_payload(transfer_id=b"xfer-1", offset=0, data=b"\x01\x02\x03"):
+    return string_payload(transfer_id) + struct.pack(">i", offset) + data
+
+
+def end_payload(transfer_id=b"xfer-1", crc=0x12345678):
+    return string_payload(transfer_id) + struct.pack(">I", crc)
+
+
+def model_status_payload(state=1, transfer_id=b"xfer-1", byte_count=16384, glasses_ns=5, reason=b""):
+    return bytes([state]) + string_payload(transfer_id) + struct.pack(">iq", byte_count, glasses_ns) + string_payload(reason)
+
+
+def stats_payload(transfer_id=b"xfer-1", glasses_ns=5, fps=30.0, drawn=100_000):
+    return string_payload(transfer_id) + struct.pack(">qfi", glasses_ns, fps, drawn)
+
+
+MODEL_STATES = [
+    MODEL_RECEIVING, MODEL_RECEIVED, MODEL_PLACING, MODEL_PLACED, MODEL_TRACKING_LOST, MODEL_FAILED, MODEL_CLOSED,
+]
+
+
+def test_round_trip_model_header():
+    sent = [
+        model_header(),
+        model_header(
+            transfer_id="", point_count=1, payload_bytes=9, source_name="",
+            box_min=(0.0, 0.0, 0.0), box_max=(0.0, 0.0, 0.0), up=(0.0, 0.0, -1.0), front=(1.0, 0.0, 0.0),
+        ),
+        model_header(transfer_id="a" * 64, point_count=MAX_MODEL_POINTS, source_name="é" * 128),
+    ]
+
+    assert read_all(b"".join(map(encode, sent))) == [as_f32(m) for m in sent]
+
+
+def test_round_trip_model_chunk():
+    sent = [
+        ModelChunk("xfer-1", 0, b""),
+        ModelChunk("xfer-1", 16384, bytes(i % 256 for i in range(MODEL_CHUNK_BYTES))),
+        ModelChunk("é", 2**31 - 1, b"\xff\x00\x07"),
+    ]
+
+    assert read_all(b"".join(map(encode, sent))) == sent
+
+
+def test_round_trip_model_end_keeps_the_crc_unsigned():
+    sent = [ModelEnd("xfer-1", 0), ModelEnd("xfer-1", 0x80000000), ModelEnd("xfer-1", 0xFFFFFFFF)]
+
+    assert read_all(b"".join(map(encode, sent))) == sent
+    assert encode(ModelEnd("x", 0xFFFFFFFF)) == raw(27, end_payload(b"x", 0xFFFFFFFF))
+
+
+def test_round_trip_close_viewer():
+    sent = [CloseViewer("xfer-1"), CloseViewer("")]
+
+    assert read_all(b"".join(map(encode, sent))) == sent
+
+
+def test_round_trip_model_status_for_every_state():
+    sent = [ModelStatus("xfer-1", state, 32_768, 2**63 - 1, f"state is {state}") for state in MODEL_STATES] + [
+        ModelStatus("", MODEL_FAILED, 0, -1, ""),
+        ModelStatus("a" * 64, MODEL_FAILED, 2**31 - 1, 0, "é" * 128),
+    ]
+
+    assert read_all(b"".join(map(encode, sent))) == sent
+
+
+def test_round_trip_viewer_stats():
+    sent = [ViewerStats("xfer-1", 123_456_789, 29.5, 100_000), ViewerStats("", 0, 0.0, 0)]
+
+    assert read_all(b"".join(map(encode, sent))) == sent
+
+
+def test_hand_built_model_payloads_are_valid():
+    data = (
+        raw(25, header_payload()) + raw(26, chunk_payload()) + raw(27, end_payload())
+        + raw(28, string_payload(b"xfer-1")) + raw(14, model_status_payload()) + raw(15, stats_payload())
+    )
+
+    read = read_all(data)
+
+    assert read[1:] == [
+        ModelChunk("xfer-1", 0, b"\x01\x02\x03"),
+        ModelEnd("xfer-1", 0x12345678),
+        CloseViewer("xfer-1"),
+        ModelStatus("xfer-1", MODEL_RECEIVING, 16384, 5, ""),
+        ViewerStats("xfer-1", 5, 30.0, 100_000),
+    ]
+    assert isinstance(read[0], ModelHeader)
+
+
+def test_model_chunk_over_max_is_rejected():
+    data = bytes(MODEL_CHUNK_BYTES + 1)
+
+    with pytest.raises(ValueError):
+        encode(ModelChunk("xfer-1", 0, data))
+    assert_rejected(raw(26, chunk_payload(data=data)))
+
+
+def test_model_header_non_unit_up_is_rejected():
+    with pytest.raises(ValueError):
+        encode(model_header(up=(0.0, 2.0, 0.0)))
+    assert_rejected(raw(25, header_payload(up=(0.0, 2.0, 0.0))))
+    assert_rejected(raw(25, header_payload(front=(0.0, 0.0, 0.0))))
+
+
+@pytest.mark.parametrize("state", [0, 8])
+def test_model_status_unknown_state_is_rejected(state):
+    assert_rejected(raw(14, model_status_payload(state=state)))
+
+
+def test_point_count_over_max_is_rejected():
+    over = MAX_MODEL_POINTS + 1
+
+    with pytest.raises(ValueError):
+        encode(model_header(point_count=over, payload_bytes=over * 9))
+    assert_rejected(raw(25, header_payload(point_count=over, payload_bytes=over * 9)))
+
+
+def test_old_reader_skips_new_types():
+    # Type 99 stands in for a type a reader doesn't know, laid out as a ModelChunk.
+    chunk = bytearray(encode(ModelChunk("xfer-1", 0, bytes(1000))))
+    assert chunk[0] == 26
+    chunk[0] = 99
+
+    assert read_all(bytes(chunk) + encode(Config(640, 480, 0))) == [Config(640, 480, 0)]
+
+
+def test_rejects_malformed_model_messages():
+    nan = float("nan")
+    malformed = [
+        raw(25, header_payload(encoding=2)),
+        raw(25, header_payload(point_count=0, payload_bytes=0)),
+        raw(25, header_payload(point_count=-1)),
+        raw(25, header_payload(payload_bytes=0)),
+        raw(25, header_payload(box=(nan, 0.0, 0.0, 1.0, 1.0, 1.0))),
+        raw(25, header_payload(box=(2.0, 0.0, 0.0, 1.0, 1.0, 1.0))),
+        raw(25, header_payload(up=(nan, 1.0, 0.0))),
+        raw(25, header_payload(transfer_id=b"a" * 65)),
+        raw(25, header_payload(source_name=bytes(257))),
+        raw(25, header_payload() + b"\x00"),
+        raw(25, header_payload()[:20]),
+        raw(26, chunk_payload(offset=-1)),
+        raw(26, string_payload(b"xfer-1")),
+        raw(27, end_payload() + b"\x00"),
+        raw(27, string_payload(b"xfer-1")),
+        raw(28, string_payload(b"x") + b"\x00"),
+        raw(28, string_payload(b"a" * 65)),
+        raw(14, model_status_payload(byte_count=-1)),
+        raw(14, model_status_payload(reason=bytes(257))),
+        raw(14, model_status_payload() + b"\x00"),
+        raw(15, stats_payload(fps=nan)),
+        raw(15, stats_payload(fps=-1.0)),
+        raw(15, stats_payload(drawn=-1)),
+        raw(15, stats_payload() + b"\x00"),
+    ]
+
+    for data in malformed:
+        assert_rejected(data)
+
+
+def test_encoder_refuses_model_messages_the_reader_would_reject():
+    refused = [
+        model_header(encoding=2),
+        model_header(point_count=0, payload_bytes=0),
+        model_header(payload_bytes=0),
+        model_header(transfer_id="a" * 65),
+        model_header(source_name="a" * 257),
+        model_header(box_min=(float("nan"), 0.0, 0.0)),
+        model_header(box_min=(2.0, 0.0, 0.0), box_max=(1.0, 1.0, 1.0)),
+        model_header(front=(0.0, 0.0, 0.5)),
+        ModelChunk("a" * 65, 0, b"x"),
+        ModelChunk("xfer-1", -1, b"x"),
+        ModelEnd("a" * 65, 0),
+        ModelEnd("xfer-1", -1),
+        ModelEnd("xfer-1", 2**32),
+        CloseViewer("a" * 65),
+        ModelStatus("a" * 65, MODEL_RECEIVING, 0, 0, ""),
+        ModelStatus("xfer-1", 0, 0, 0, ""),
+        ModelStatus("xfer-1", MODEL_RECEIVING, -1, 0, ""),
+        ModelStatus("xfer-1", MODEL_FAILED, 0, 0, "a" * 257),
+        ViewerStats("a" * 65, 0, 30.0, 0),
+        ViewerStats("xfer-1", 0, float("nan"), 0),
+        ViewerStats("xfer-1", 0, -1.0, 0),
+        ViewerStats("xfer-1", 0, 30.0, -1),
     ]
 
     for msg in refused:

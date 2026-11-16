@@ -58,6 +58,9 @@ class TestFrameSource(
         run?.encoder?.requestKeyframe()
     }
 
+    // The test images never open a camera.
+    override val isCameraClosed: Boolean get() = true
+
     override fun release() = stop()
 
     private fun produce(current: Run, reportError: (String) -> Unit) {

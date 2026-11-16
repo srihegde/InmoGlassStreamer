@@ -37,6 +37,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  * tops out at the requested rate, fast enough for that size; otherwise onError says what is
  * missing. Camera work runs on one control thread, so a stop followed by a start never overlaps;
  * frames are copied on a per-capture thread and encoded on the encoder's own.
+ *
+ * [isCameraClosed] turns true only when every device opened has reported
+ * `CameraDevice.StateCallback.onClosed`, after the camera service has disconnected it, about 350 ms
+ * after [stop] on the glasses.
  */
 // MainActivity starts captures only once the camera permission is granted.
 @SuppressLint("MissingPermission")
@@ -85,6 +89,10 @@ class Camera2Source(
     /** Control thread only. */
     private var capture: Capture? = null
 
+    private val releases = CameraReleases()
+
+    override val isCameraClosed: Boolean get() = releases.allClosed
+
     override fun start(settings: StreamSettings, output: (StreamMessage) -> Unit, onError: (String) -> Unit) {
         control.post { open(settings, output, onError) }
     }
@@ -112,7 +120,14 @@ class Camera2Source(
             logTimestampSource(characteristics)
             val fpsRange = checkOffered(characteristics, settings)
             val rotation = characteristics[CameraCharacteristics.SENSOR_ORIENTATION] ?: 0
-            manager.openCamera(CAMERA_ID, DeviceCallback(current, fpsRange, rotation), control)
+            val device = releases.opening()
+            try {
+                manager.openCamera(CAMERA_ID, DeviceCallback(current, fpsRange, rotation, device), control)
+            } catch (e: Exception) {
+                // No callback will come for a device that couldn't be asked for.
+                device.released()
+                throw e
+            }
         } catch (e: UnsupportedSettings) {
             current.fail(e.message.orEmpty())
         } catch (e: CameraAccessException) {
@@ -153,10 +168,12 @@ class Camera2Source(
         return range
     }
 
+    /** Every path ends in `device.close()`, whose [onClosed] marks the device released. */
     private inner class DeviceCallback(
         private val current: Capture,
         private val fpsRange: Range<Int>,
         private val rotation: Int,
+        private val release: CameraReleases.Device,
     ) : CameraDevice.StateCallback() {
 
         override fun onOpened(device: CameraDevice) {
@@ -178,6 +195,11 @@ class Camera2Source(
         override fun onDisconnected(device: CameraDevice) {
             device.close()
             current.fail("camera 0 was taken by another app")
+        }
+
+        override fun onClosed(device: CameraDevice) {
+            release.released()
+            Log.i(TAG, "Camera 0 closed")
         }
 
         override fun onError(device: CameraDevice, error: Int) {

@@ -10,4 +10,13 @@
     <string name="status_bluetooth_off">Bluetooth is off</string>
     <string name="status_camera_permission">Camera permission needed</string>
     <string name="status_bluetooth_permission">Bluetooth permission needed</string>
+    <!-- The AR viewer's HUD (spec, Screens and copy). -->
+    <string name="viewer_receiving">Receiving model from phone… %1$d%%</string>
+    <string name="viewer_look">Look where you want the model · tap to place</string>
+    <string name="viewer_distance">distance %1$.1f m</string>
+    <string name="viewer_adjust">ADJUST · Height · Distance · Turn · Size</string>
+    <string name="viewer_adjust_hint">swipe to change · tap: next · double-tap: done</string>
+    <string name="viewer_tracking_unavailable">Head tracking unavailable</string>
+    <string name="viewer_tracking_lost">Tracking lost: look around slowly</string>
+    <string name="viewer_transfer_failed">Model transfer failed. Send again from the phone.</string>
 </resources>

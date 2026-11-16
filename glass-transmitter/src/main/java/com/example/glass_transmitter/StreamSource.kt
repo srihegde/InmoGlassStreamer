@@ -13,6 +13,12 @@ interface StreamSource : CameraPort {
     /** Asks for the next frame to be a keyframe, e.g. after the send queue dropped frames. Any thread. */
     fun requestKeyframe()
 
+    /**
+     * Whether camera 0 is really closed: no device of ours is opening, open or still closing. It turns
+     * true some time after [stop]; head tracking must not start before. Any thread.
+     */
+    val isCameraClosed: Boolean
+
     /** Frees what the source keeps between captures. Call once, when it is no longer needed. */
     fun release()
 }

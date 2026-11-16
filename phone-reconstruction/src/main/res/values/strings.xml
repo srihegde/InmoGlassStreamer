@@ -51,6 +51,7 @@
     <string name="setting_keyframe_interval">Keyframe interval</string>
     <string name="setting_logging">Logging</string>
     <string name="setting_calibration">Calibration</string>
+    <string name="setting_points_to_glasses">Points sent to glasses</string>
     <string name="calibration_no_glasses">No glasses connected</string>
     <string name="calibration_none">Not calibrated yet</string>
     <string name="processor_automatic">Automatic</string>
@@ -65,6 +66,7 @@
     <string name="choice_fps">%1$d fps</string>
     <string name="choice_mbps">%1$s Mbps</string>
     <string name="choice_seconds">%1$s s</string>
+    <string name="choice_points">%1$s points</string>
     <string name="model_view">3D view of the room model and the camera path</string>
 
     <string name="depth_unavailable">The depth model can\'t run on %1$s. Choose Automatic in Settings.</string>
@@ -76,4 +78,16 @@
     <string name="saved_as">Saved on the phone as %1$s</string>
     <string name="log_saved_as">Saved the log as %1$s</string>
     <string name="save_failed">Couldn\'t save the model: %1$s</string>
+
+    <!-- Done: sending the model to the glasses, and what the glasses report. -->
+    <string name="glasses_not_connected">Glasses not connected</string>
+    <string name="sending_to_glasses">Sending to glasses… %1$d%% · ~%2$d s left</string>
+    <!-- Until the rate is known there is no time left to show. -->
+    <string name="sending_to_glasses_no_eta">Sending to glasses… %1$d%%</string>
+    <string name="on_glasses">On glasses · %1$s points · sent in %2$.1f s</string>
+    <string name="glasses_placing">Placing</string>
+    <string name="glasses_placed">Placed</string>
+    <string name="glasses_tracking_lost">Tracking lost</string>
+    <string name="glasses_failed">Failed: %1$s</string>
+    <string name="close_on_glasses">Close on glasses</string>
 </resources>

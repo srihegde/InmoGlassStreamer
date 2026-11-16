@@ -602,3 +602,209 @@ def test_main_json_emits_the_report(tmp_path, capsys):
 def test_main_exits_2_when_the_folder_is_missing(tmp_path, capsys):
     assert main([str(tmp_path / "nope")]) == 2
     assert "nope" in capsys.readouterr().err
+
+
+# A per-send view folder (views/<transferId>/), written by the phone's ViewLogger when Logging is on.
+VIEW_HEADERS = {
+    "events.csv": "phoneNs,event,detail",
+    "render_fps.csv": "phoneNs,glassesNs,renderFps,pointsDrawn",
+}
+
+
+def write_view(view_dir, view_json=None, events=None, render_fps=None):
+    """Writes a valid view folder and returns its path."""
+    view_dir.mkdir(parents=True, exist_ok=True)
+    info = {
+        "transferId": view_dir.name,
+        "sourceModel": "model-20261115-100000.ply",
+        "sourcePoints": 150000,
+        "pointsSent": 100000,
+        "payloadBytes": 900000,
+        "prepareMs": 450,
+        "transferMs": 3450,
+        "glassesReceiveMs": 2800.25,
+        "phoneSendMs": 2900.5,
+        "throughputKbps": 2400.0,
+        "renderFps": {"median": 31.0, "p10": 28.0, "min": 25.0},
+        "settings": {"pointsToGlasses": 100000, "logging": True},
+        "clockSamples": [
+            {"pingId": k, "phoneSendNs": k * 10, "glassesRecvNs": k * 10 + 3, "glassesSendNs": k * 10 + 4, "phoneRecvNs": k * 10 + 10}
+            for k in range(3)
+        ],
+        "outcome": "placed",
+    }
+    info.update(view_json or {})
+    (view_dir / "view.json").write_text(json.dumps(info))
+    body = {
+        "events.csv": events
+        if events is not None
+        else [
+            "1000,send_started,points=100000 bytes=900000",
+            "1100,first_chunk,1100",
+            "2000,last_chunk,2000",
+            "4000,glasses_received,transferMs=3000 glassesNs=9000000 firstReceivingGlassesNs=6199750",
+            "5000,placed,",
+            "6000,viewer_closed,",
+        ],
+        "render_fps.csv": render_fps if render_fps is not None else ["5100,9100,31.0,100000", "6100,10100,30.5,100000"],
+    }
+    for name, header in VIEW_HEADERS.items():
+        (view_dir / name).write_text("\n".join([header, *body[name]]) + "\n")
+    return view_dir
+
+
+def test_valid_view_folder_passes(tmp_path):
+    report = validate(write_view(tmp_path / "20261115-100000-a1b2"))
+    assert report["ok"], report["failures"]
+    assert report["warnings"] == []
+    assert report["files"] == {"view.json": "ok", "events.csv": "ok", "render_fps.csv": "ok"}
+    assert report["counts"] == {"eventRows": 6, "renderFpsRows": 2, "clockSamples": 3}
+
+
+def test_a_failed_send_with_no_stats_passes(tmp_path):
+    view = write_view(
+        tmp_path / "20261115-100000-a1b2",
+        view_json={
+            "outcome": "failed", "transferMs": None, "glassesReceiveMs": None, "phoneSendMs": None,
+            "throughputKbps": None, "renderFps": None,
+        },
+        events=["1000,send_started,points=100000 bytes=900000", "1100,failed,Glasses stopped answering"],
+        render_fps=[],
+    )
+    report = validate(view)
+    assert report["ok"], report["failures"]
+    assert report["warnings"] == []
+
+
+def test_view_missing_transfer_ms_fails(tmp_path):
+    view = write_view(tmp_path / "20261115-100000-a1b2")
+    info = json.loads((view / "view.json").read_text())
+    del info["transferMs"]
+    (view / "view.json").write_text(json.dumps(info))
+    assert_fails(validate(view), "transferMs")
+
+
+@pytest.mark.parametrize("key", ["prepareMs", "glassesReceiveMs"])
+def test_view_missing_a_time_key_fails(tmp_path, key):
+    view = write_view(tmp_path / "20261115-100000-a1b2")
+    info = json.loads((view / "view.json").read_text())
+    del info[key]
+    (view / "view.json").write_text(json.dumps(info))
+    assert_fails(validate(view), key)
+
+
+def test_prepare_ms_is_never_null(tmp_path):
+    view = write_view(tmp_path / "20261115-100000-a1b2", view_json={"prepareMs": None})
+    assert_fails(validate(view), "prepareMs")
+
+
+def test_a_transfer_time_under_the_prepare_time_only_warns(tmp_path):
+    view = write_view(tmp_path / "20261115-100000-a1b2", view_json={"prepareMs": 5000})
+    report = validate(view)
+    assert report["ok"], report["failures"]
+    assert any("prepareMs" in w for w in report["warnings"])
+
+
+def test_a_placed_view_needs_its_transfer_time(tmp_path):
+    view = write_view(tmp_path / "20261115-100000-a1b2", view_json={"transferMs": None})
+    assert_fails(validate(view), "transferMs")
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("outcome", "exploded"),
+        ("transferMs", "slow"),
+        ("transferMs", -1),
+        ("prepareMs", "soon"),
+        ("glassesReceiveMs", -2.5),
+        ("pointsSent", 1.5),
+        ("settings", []),
+        ("renderFps", {"median": 30.0}),
+        ("renderFps", {"median": "x", "p10": 1, "min": 1}),
+        ("clockSamples", [{"pingId": 0}]),
+        ("clockSamples", "none"),
+    ],
+)
+def test_view_fields_of_the_wrong_kind_fail(tmp_path, key, value):
+    view = write_view(tmp_path / "20261115-100000-a1b2", view_json={key: value})
+    assert_fails(validate(view), key)
+
+
+def test_view_missing_a_file_fails(tmp_path):
+    view = write_view(tmp_path / "20261115-100000-a1b2")
+    (view / "render_fps.csv").unlink()
+    assert_fails(validate(view), "render_fps.csv is missing")
+
+
+def test_view_bad_render_fps_header_fails(tmp_path):
+    view = write_view(tmp_path / "20261115-100000-a1b2")
+    edit_csv(view, "render_fps.csv", lambda lines: ["phoneNs,fps"] + lines[1:])
+    assert_fails(validate(view), "render_fps.csv header")
+
+
+def test_view_bad_events_header_fails(tmp_path):
+    view = write_view(tmp_path / "20261115-100000-a1b2")
+    edit_csv(view, "events.csv", lambda lines: ["time,event,detail"] + lines[1:])
+    assert_fails(validate(view), "events.csv header")
+
+
+def test_view_non_numeric_render_fps_rows_fail(tmp_path):
+    view = write_view(tmp_path / "20261115-100000-a1b2", render_fps=["5100,9100,fast,100000", "6100,10100,30.5"])
+    report = validate(view)
+    assert_fails(report, "render_fps.csv has malformed rows")
+    assert "line 2" in report["failures"][0] and "line 3" in report["failures"][0]
+
+
+def test_view_unknown_event_name_fails(tmp_path):
+    view = write_view(tmp_path / "20261115-100000-a1b2", events=["1000,send_started,", "1100,exploded,"])
+    assert_fails(validate(view), "exploded")
+
+
+def test_view_events_with_a_quoted_detail_pass(tmp_path):
+    view = write_view(
+        tmp_path / "20261115-100000-a1b2",
+        view_json={"outcome": "failed", "transferMs": None, "glassesReceiveMs": None, "phoneSendMs": None, "throughputKbps": None},
+        events=['1000,send_started,', '1100,failed,"Glasses, gone"'],
+    )
+    assert validate(view)["ok"]
+
+
+def test_odd_but_usable_views_only_warn(tmp_path):
+    view = write_view(
+        tmp_path / "20261115-100000-a1b2",
+        view_json={"transferId": "someone-else", "payloadBytes": 12, "renderFps": None},
+    )
+    report = validate(view)
+    assert report["ok"], report["failures"]
+    text = " ".join(report["warnings"])
+    assert "transferId" in text
+    assert "payloadBytes" in text
+    assert "render_fps.csv" in text
+
+
+def test_unreadable_view_json_fails(tmp_path):
+    view = write_view(tmp_path / "20261115-100000-a1b2")
+    (view / "view.json").write_text("{not json")
+    # Without a readable view.json the folder is still a view folder: it has the file.
+    assert_fails(validate(view), "view.json can't be read")
+
+
+def test_main_validates_a_view_folder(tmp_path, capsys):
+    view = write_view(tmp_path / "20261115-100000-a1b2")
+    assert main([str(view)]) == 0
+    out = capsys.readouterr().out
+    assert "view folder" in out
+    assert "OK" in out
+    (view / "events.csv").unlink()
+    assert main([str(view)]) == 1
+
+
+def test_run_folders_still_validate(tmp_path):
+    run = write_run(tmp_path / "run")
+    assert not (run / "view.json").exists()
+    report = validate(run)
+    assert report["ok"], report["failures"]
+    assert "view.json" not in report["files"]
+    assert report["recordOnly"] is False
+    assert validate(write_run(tmp_path / "rec", record_only=True))["ok"]

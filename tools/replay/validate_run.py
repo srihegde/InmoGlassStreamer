@@ -2,6 +2,9 @@
 
     python validate_run.py <run_dir> [--json]
 
+A folder with a view.json is a per-send view folder (views/<transferId>/, written for each model sent to
+the glasses) and is checked as one: see the end of this text.
+
 The folder holds run.json, stream.bin (the glasses' raw messages in the wire format), stream-index.csv
 and the CSV logs the phone's RunLogger writes. This checks every file is there with its header,
 stream.bin parses, the counts and orderings the KPIs rely on hold (frame pts and IMU timestamps strictly
@@ -16,6 +19,11 @@ are reported, with a warning for a value of the wrong kind. events.csv's map_mer
 carryover_rejected rows are checked against those counts (a mismatch warns, and only when the logs are complete).
 poses.csv may have the 12-column header (with `scale`) or, from runs before camera-only tracking, the
 11-column one. See RUN_FOLDER.md for every file and key.
+
+A view folder holds view.json, events.csv (same header as a run's, with the send's events) and
+render_fps.csv. This checks view.json's keys and their kinds (transferMs, glassesReceiveMs, phoneSendMs and
+throughputKbps are numbers, or null for a send that never finished; a placed send has a transferMs;
+prepareMs is always a number), the outcome, both CSVs' headers, every events.csv name, and that render_fps.csv's rows are numbers.
 
 Exit status: 0 when the run is valid, 1 when it has failures, 2 when the folder doesn't exist.
 """
@@ -40,6 +48,7 @@ from streamwire import (
 
 RUN_JSON = "run.json"
 STREAM_BIN = "stream.bin"
+VIEW_JSON = "view.json"
 
 # Each CSV's exact first line, as RunFiles/LogKind in the phone's logging package write it.
 CSV_HEADERS = {
@@ -52,6 +61,32 @@ CSV_HEADERS = {
     "utilization.csv": "phoneNs,cpuApp,memAppBytes,thermalStatus,thermalHeadroom,gpu",
     "events.csv": "phoneNs,event,detail",
 }
+# A view folder's CSVs: events.csv is the run folder's (see CSV_HEADERS), render_fps.csv is its own.
+VIEW_CSV_HEADERS = {
+    "events.csv": CSV_HEADERS["events.csv"],
+    "render_fps.csv": "phoneNs,glassesNs,renderFps,pointsDrawn",
+}
+_VIEW_ROW_COUNT_KEYS = {"events.csv": "eventRows", "render_fps.csv": "renderFpsRows"}
+# What events.csv names in a view folder, as ModelSender's listener reports them.
+VIEW_EVENTS = (
+    "send_started", "first_chunk", "last_chunk", "glasses_received", "placed", "adjust_done", "tracking_lost",
+    "failed", "viewer_closed",
+)  # fmt: skip
+# view.json's keys; renderFps, transferMs, glassesReceiveMs, phoneSendMs and throughputKbps may be null.
+_VIEW_KEYS = (
+    "transferId", "sourceModel", "sourcePoints", "pointsSent", "payloadBytes", "prepareMs", "transferMs",
+    "glassesReceiveMs", "phoneSendMs", "throughputKbps", "renderFps", "settings", "clockSamples", "outcome",
+)  # fmt: skip
+_VIEW_COUNTS = ("sourcePoints", "pointsSent", "payloadBytes")
+# prepareMs (the tap on Send to the sender's start) is always known, so it is never null.
+_VIEW_PREPARE = "prepareMs"
+_VIEW_TIMES = ("transferMs", "glassesReceiveMs", "phoneSendMs", "throughputKbps")
+_VIEW_FPS_KEYS = ("median", "p10", "min")
+_VIEW_CLOCK_KEYS = ("pingId", "phoneSendNs", "glassesRecvNs", "glassesSendNs", "phoneRecvNs")
+VIEW_OUTCOMES = ("placed", "failed", "closed", "disconnected")
+# A model point is 9 bytes on the wire (3 x uint16 position, 3 bytes colour).
+_BYTES_PER_POINT = 9
+
 # Headers older runs have instead: poses.csv before its scale column (camera-only tracking, 2026-11-02).
 LEGACY_CSV_HEADERS = {
     "poses.csv": "ptsUs,state,mapId,tx,ty,tz,qx,qy,qz,qw,trackMs",
@@ -172,6 +207,8 @@ def _summarise(summary, details):
 def validate(run_dir) -> dict:
     """Checks the run folder and returns {"ok", "failures", "warnings", "counts", "files", ...}."""
     run_dir = Path(run_dir)
+    if (run_dir / VIEW_JSON).is_file():
+        return _validate_view(run_dir)
     report = _Report()
 
     info = _read_run_json(run_dir, report)
@@ -211,6 +248,160 @@ def validate(run_dir) -> dict:
         "recordOnly": record_only,
         "stoppedForStorage": stopped_for_storage,
     }
+
+
+def _validate_view(view_dir) -> dict:
+    """Checks a view folder (views/<transferId>/): view.json, events.csv and render_fps.csv."""
+    report = _Report()
+    info = _read_json_object(view_dir, VIEW_JSON, report)
+    tables = {name: _read_csv(view_dir, name, report, VIEW_CSV_HEADERS, _VIEW_ROW_COUNT_KEYS) for name in VIEW_CSV_HEADERS}
+    if info is not None:
+        _check_view_json(info, view_dir.name, report)
+    _check_view_events(tables["events.csv"], report)
+    _check_view_fps(tables["render_fps.csv"], info, report)
+    return {
+        "ok": not report.failures,
+        "failures": report.failures,
+        "warnings": report.warnings,
+        "counts": report.counts,
+        "files": report.files,
+        "kind": "view",
+        "recordOnly": False,
+        "stoppedForStorage": False,
+    }
+
+
+def _read_json_object(folder, name, report) -> dict | None:
+    """The folder's [name] as a dict, or None when it is missing or unusable (the failure is recorded)."""
+    path = folder / name
+    if not path.is_file():
+        report.files[name] = "missing"
+        report.fail(f"{name} is missing")
+        return None
+    try:
+        info = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:  # UnicodeDecodeError and JSONDecodeError are ValueErrors
+        report.files[name] = "unreadable"
+        report.fail(f"{name} can't be read: {e}")
+        return None
+    if not isinstance(info, dict):
+        report.files[name] = "unreadable"
+        report.fail(f"{name} is not a JSON object")
+        return None
+    report.files[name] = "ok"
+    return info
+
+
+def _check_view_json(info, folder_name, report):
+    missing = [key for key in _VIEW_KEYS if key not in info]
+    if missing:
+        report.fail(f"{VIEW_JSON} is missing {', '.join(missing)}")
+    for key in _VIEW_COUNTS:
+        if key in info and not _is_count(info[key]):
+            report.fail(f"{VIEW_JSON} {key} must be a whole number, not {info[key]!r}")
+    if _VIEW_PREPARE in info and not (_is_number(info[_VIEW_PREPARE]) and info[_VIEW_PREPARE] >= 0):
+        report.fail(f"{VIEW_JSON} {_VIEW_PREPARE} must be a number of at least 0, not {info[_VIEW_PREPARE]!r}")
+    for key in _VIEW_TIMES:
+        value = info.get(key)
+        if key in info and value is not None and not (_is_number(value) and value >= 0):
+            report.fail(f"{VIEW_JSON} {key} must be a number of at least 0 or null, not {value!r}")
+    for key in ("transferId", "sourceModel"):
+        if key in info and not (isinstance(info[key], str) and info[key]):
+            report.fail(f"{VIEW_JSON} {key} must be a name, not {info[key]!r}")
+    if "settings" in info and not isinstance(info["settings"], dict):
+        report.fail(f"{VIEW_JSON} settings must be an object, not {info['settings']!r}")
+    if "renderFps" in info:
+        _check_view_render_fps(info["renderFps"], report)
+    if "clockSamples" in info:
+        _check_view_clock_samples(info["clockSamples"], report)
+    outcome = info.get("outcome")
+    if "outcome" in info and outcome not in VIEW_OUTCOMES:
+        report.fail(f"{VIEW_JSON} outcome must be one of {', '.join(VIEW_OUTCOMES)}, not {outcome!r}")
+    if outcome == "placed" and info.get("transferMs") is None:
+        report.fail(f"{VIEW_JSON} transferMs is null for a placed send: the glasses must have received the model")
+
+    transfer, prepare = info.get("transferMs"), info.get(_VIEW_PREPARE)
+    if _is_number(transfer) and _is_number(prepare) and transfer < prepare:
+        report.warn(f"{VIEW_JSON} transferMs {transfer} is less than prepareMs {prepare}: it includes it")
+
+    transfer_id = info.get("transferId")
+    if isinstance(transfer_id, str) and transfer_id != folder_name:
+        report.warn(f"{VIEW_JSON} transferId {transfer_id!r} is not the folder's name {folder_name!r}")
+    sent, payload = info.get("pointsSent"), info.get("payloadBytes")
+    if _is_count(sent) and _is_count(payload) and payload != sent * _BYTES_PER_POINT:
+        report.warn(f"{VIEW_JSON} payloadBytes is {payload} for {sent} points, expected {sent * _BYTES_PER_POINT}")
+
+
+def _check_view_render_fps(fps, report):
+    if fps is None:
+        return
+    if not isinstance(fps, dict) or not all(_is_number(fps.get(k)) and fps[k] >= 0 for k in _VIEW_FPS_KEYS):
+        report.fail(f"{VIEW_JSON} renderFps must be null or {{median, p10, min}}, all numbers of at least 0, not {fps!r}")
+
+
+def _check_view_clock_samples(samples, report):
+    if not isinstance(samples, list):
+        report.fail(f"{VIEW_JSON} clockSamples must be a list, not {samples!r}")
+        return
+    bad = [
+        f"#{i}" for i, s in enumerate(samples)
+        if not isinstance(s, dict) or not all(isinstance(s.get(k), int) and not isinstance(s.get(k), bool) for k in _VIEW_CLOCK_KEYS)
+    ]  # fmt: skip
+    report.fail_each(f"{VIEW_JSON} clockSamples must each have whole numbers {'/'.join(_VIEW_CLOCK_KEYS)}", bad)
+    report.counts["clockSamples"] = len(samples)
+
+
+def _check_view_events(rows, report):
+    if rows is None:
+        return
+    bad = []
+    for line_number, cells in rows:
+        if len(cells) != 3:
+            bad.append(f"line {line_number} has {len(cells)} cells, expected 3")
+            continue
+        phone_ns, event, _ = cells
+        if not _is_int_text(phone_ns):
+            bad.append(f"line {line_number} has a bad phoneNs {phone_ns!r}")
+        elif event not in VIEW_EVENTS:
+            bad.append(f"line {line_number} has an unknown event {event!r}")
+    report.fail_each("events.csv has malformed rows", bad)
+
+
+def _check_view_fps(rows, info, report):
+    if rows is None:
+        return
+    bad = []
+    for line_number, cells in rows:
+        problem = _row_problem(cells, (int, int, _fps, _count_text))
+        if problem:
+            bad.append(f"line {line_number} {problem}")
+    report.fail_each("render_fps.csv has malformed rows", bad)
+    if info is not None and "renderFps" in info and (info["renderFps"] is None) != (not rows):
+        report.warn(
+            f"{VIEW_JSON} renderFps is {'null' if info['renderFps'] is None else 'set'} but render_fps.csv has {len(rows)} rows"
+        )
+
+
+def _is_int_text(text) -> bool:
+    try:
+        int(text)
+    except ValueError:
+        return False
+    return True
+
+
+def _fps(text):
+    """render_fps.csv's renderFps cell: a number of at least 0."""
+    value = float(text)
+    if not (math.isfinite(value) and value >= 0):
+        raise ValueError(f"{text!r} is not a number of at least 0")
+    return value
+
+
+def _count_text(text):
+    """render_fps.csv's pointsDrawn cell: a whole number of at least 0."""
+    if int(text) < 0:
+        raise ValueError(f"{text!r} is negative")
 
 
 def _is_count(value) -> bool:
@@ -370,7 +561,7 @@ def _is_map_scale(m) -> bool:
     return scale is None or (_is_number(scale) and scale > 0)
 
 
-def _read_csv(run_dir, name, report):
+def _read_csv(run_dir, name, report, headers=CSV_HEADERS, count_keys=_ROW_COUNT_KEYS):
     """The CSV's data rows as (line number, cells), or None when it is missing or has the wrong header."""
     path = run_dir / name
     if not path.is_file():
@@ -386,16 +577,16 @@ def _read_csv(run_dir, name, report):
     header = lines[0].strip() if lines else ""
     if header == LEGACY_CSV_HEADERS.get(name):
         report.legacy.add(name)
-    elif header != CSV_HEADERS[name]:
+    elif header != headers[name]:
         report.files[name] = "wrong header"
-        report.fail(f"{name} header is {header!r}, expected {CSV_HEADERS[name]!r}")
+        report.fail(f"{name} header is {header!r}, expected {headers[name]!r}")
         return None
     report.files[name] = "ok"
     rows = []
     for line_number, line in enumerate(lines[1:], start=2):
         if line.strip():
             rows.append((line_number, next(csv.reader([line]))))
-    report.counts[_ROW_COUNT_KEYS[name]] = len(rows)
+    report.counts[count_keys[name]] = len(rows)
     return rows
 
 
@@ -656,7 +847,7 @@ def _check_merge_events(rows, tracker, complete_logs, report):
 
 
 def format_report(run_dir, result) -> str:
-    kind = "record-only run" if result["recordOnly"] else "full pipeline run"
+    kind = "view folder" if result.get("kind") == "view" else "record-only run" if result["recordOnly"] else "full pipeline run"
     failures = result["failures"]
     status = "OK" if result["ok"] else f"FAILED ({len(failures)} failure{'s' if len(failures) != 1 else ''})"
     lines = [f"Run folder: {run_dir}", f"Run type:   {kind}", f"Result:     {status}", "", "Files:"]
@@ -674,7 +865,7 @@ def format_report(run_dir, result) -> str:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("run_dir", type=Path, help="a run folder, runs/<runId>/")
+    parser.add_argument("run_dir", type=Path, help="a run folder, runs/<runId>/, or a view folder, views/<transferId>/")
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
     args = parser.parse_args(argv)
 

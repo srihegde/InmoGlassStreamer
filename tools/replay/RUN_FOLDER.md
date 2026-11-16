@@ -13,6 +13,10 @@ tools/replay/.venv/bin/python tools/replay/validate_run.py recordings/runs/<runI
 the KPIs rely on hold. This page says what each file and column is, so the Part A and Part B KPIs can be
 computed from them.
 
+Each model sent to the glasses (Part B's AR display) writes a second kind of folder, `views/<transferId>/`,
+next to `runs/`; see *Send folders* below. `validate_run.py` takes either: it treats a folder that has a
+`view.json` as a send folder.
+
 ## Clocks
 
 Two clocks appear, and every time column says which:
@@ -207,6 +211,79 @@ apps read the total CPU or the NPU.
 | `keyframe_failed` | Why a keyframe failed |
 | `logging_stopped` | The free space ran low; nothing more is logged |
 | `logging_error` | A file couldn't be written; nothing more is logged |
+
+## Send folders
+
+With **Logging** on when Send to glasses is pressed, that send writes a folder of its own, next to the capture
+folders: `/sdcard/Android/data/com.example.inmoglassstreamer.reconstruction/files/views/<transferId>/`. The
+transfer id has the same form as a run id (`20261115-100000-a1b2`, made when the transfer starts). The setting
+is read once, when the send starts: turning Logging off during a send doesn't cut its log short, and a send
+started with Logging off writes nothing. Pull and check one the same way:
+
+```sh
+adb pull /sdcard/Android/data/com.example.inmoglassstreamer.reconstruction/files/views/<transferId> recordings/views/
+tools/replay/.venv/bin/python tools/replay/validate_run.py recordings/views/<transferId>
+```
+
+The folder is finished when the sender returns to Idle (the viewer was closed, or a new send replaced it) or
+fails, or when the app closes; a send still shown when the next one starts is finished then (outcome `placed`
+or `closed`). `view.json` is written last, whole, when the send ends; a folder without it (the app
+was killed mid-send) has only the two CSVs and isn't recognised as a send folder. Times are on the phone's
+clock (see *Clocks*) unless a column says glasses.
+
+| File | What |
+|---|---|
+| `view.json` | The send: ids, sizes, times, throughput, render-fps summary, settings, clock samples, outcome |
+| `events.csv` | The send's events, with the run folder's header `phoneNs,event,detail` |
+| `render_fps.csv` | One row per ViewerStats message the glasses sent while the model was shown |
+
+### view.json
+
+| Key | What |
+|---|---|
+| `transferId` | The transfer's id, also the folder name and the id in `ModelHeader`, `ModelStatus` and `ViewerStats` |
+| `sourceModel` | The saved model's file name (the model the points were thinned from); `unsaved` if it wasn't saved |
+| `sourcePoints` | Points in the model before thinning |
+| `pointsSent` | Points sent: the model thinned to at most Settings' *Points sent to glasses* (50k, 100k or 200k) |
+| `payloadBytes` | Bytes of the point payload: 9 per point (the validator warns if it isn't) |
+| `prepareMs` | From the phone's tap on Send to the sender's start (the header going out): the time spent thinning the model to *Points sent to glasses* and encoding it. Phone clock. Always a number |
+| `transferMs` | The transfer time: from the phone's tap on Send to the glasses' RECEIVED status, which they send after checking the CRC. Phone clock; it includes `prepareMs`. null if the glasses never received the model |
+| `glassesReceiveMs` | The glasses' own part: their RECEIVED time minus the time of their first RECEIVING status for this transfer (the first chunk in), both on the glasses' clock, so no clock sync is involved. null if either is missing |
+| `phoneSendMs` | The phone's part of that: from the first chunk written to the last chunk written (ms, with decimals). null if the chunks never all went |
+| `throughputKbps` | Mean link throughput: `payloadBytes × 8 / (transferMs − prepareMs)` (bits per ms is kbit/s), the payload over the link part only (the sender's start to RECEIVED), not the preparation. null without a `transferMs`, or when that part is 0 |
+| `renderFps` | The glasses' render rate over every ViewerStats of the send: `{median, p10, min}` in frames per second (the median is the mean of the middle two for an even count; p10 is the nearest-rank 10th percentile: the value 10% of the rates are at or below). null if no stats arrived |
+| `settings` | The phone's settings when the send started, as run.json's `settings`, plus `pointsToGlasses` |
+| `clockSamples` | The clock-sync samples that arrived while the send was logged: `{pingId, phoneSendNs, glassesRecvNs, glassesSendNs, phoneRecvNs}`, the same figures as a row of `clock.csv` without its derived columns. Use them to put a glasses time (such as a `render_fps.csv` `glassesNs`) on the phone's clock: offset = `((glassesRecvNs - phoneSendNs) + (glassesSendNs - phoneRecvNs)) / 2` |
+| `outcome` | `placed` if the glasses ever reported the model PLACED (whatever happened after); otherwise `failed` (a failure, such as a CRC mismatch or the glasses not answering for 10 s), `disconnected` (the link to the glasses went), or `closed` (the viewer was closed, or another send replaced it, without the model having been placed) |
+
+So `transferMs = prepareMs + (the link part)`. The sender keeps at most 8 chunks of 16 KiB in flight and
+refills on the glasses' acknowledgements, so `phoneSendMs` includes those waits too. What the link part adds
+to it is the time before the first chunk (the header going out) and the wait after the last one for the final
+acknowledgements and the CRC check. (The phone's Done screen shows "sent in X s" as the link part only, the
+sender's start to RECEIVED, without the preparation.)
+
+### events.csv (send folders)
+
+`phoneNs,event,detail` (phone clock; a detail with a comma is quoted). Only these events appear here:
+
+| Event | Detail |
+|---|---|
+| `send_started` | `points=<n> bytes=<n>`, the model about to go |
+| `first_chunk` | The phone's clock in ns, when the first chunk was written |
+| `last_chunk` | The phone's clock in ns, when the last chunk was written |
+| `glasses_received` | `transferMs=<n> glassesNs=<n> firstReceivingGlassesNs=<n>`: the glasses have all the points and the CRC matched. `transferMs` is the link part (the sender's start to now, phone clock); `glassesNs` is the glasses' clock in the RECEIVED status and `firstReceivingGlassesNs` in their first RECEIVING status (left out if there was none), whose difference is `glassesReceiveMs` |
+| `placed` | The wearer placed the model (the first time) |
+| `adjust_done` | The wearer finished adjusting a placed model |
+| `tracking_lost` | The glasses lost their tracking, so the model is hidden |
+| `failed` | Why the send failed |
+| `viewer_closed` | The viewer was closed (from the phone or the glasses) |
+
+### render_fps.csv
+
+`phoneNs,glassesNs,renderFps,pointsDrawn`: one row for each ViewerStats message, about one a second while the
+model is shown. `phoneNs` is when it reached the phone (phone clock), `glassesNs` when the glasses made it
+(glasses clock: join them through `clockSamples`), `renderFps` the frames per second they drew over the
+last second and `pointsDrawn` the points in each frame. The render-fps target is at least 30 at 100k points.
 
 ## Part A KPIs
 

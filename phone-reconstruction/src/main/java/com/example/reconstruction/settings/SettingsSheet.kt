@@ -34,7 +34,8 @@ import com.google.android.material.materialswitch.MaterialSwitch
  * [DepthEstimator.NPU_ENABLED] is false.
  *
  * Resolution, Frame rate, Bitrate and Keyframe interval are how the glasses capture and encode, and
- * Logging turns the run's log files on. Calibration only lists the resolutions the connected glasses are
+ * Logging turns the run's log files on. Points sent to glasses is how far Done thins a model before
+ * sending it to the glasses. Calibration only lists the resolutions the connected glasses are
  * calibrated at, from the calibrations on the phone; make the sheet with [newInstance] to say which
  * glasses are connected, otherwise it shows that none are.
  */
@@ -57,6 +58,7 @@ class SettingsSheet : BottomSheetDialogFragment() {
     private lateinit var frameRateValue: TextView
     private lateinit var bitrateValue: TextView
     private lateinit var keyframeValue: TextView
+    private lateinit var pointsToGlassesValue: TextView
 
     /** The list of choices that is open, if any, so it goes when the sheet does. */
     private var choiceDialog: Dialog? = null
@@ -83,6 +85,7 @@ class SettingsSheet : BottomSheetDialogFragment() {
         frameRateValue = view.findViewById(R.id.frame_rate_value)
         bitrateValue = view.findViewById(R.id.bitrate_value)
         keyframeValue = view.findViewById(R.id.keyframe_value)
+        pointsToGlassesValue = view.findViewById(R.id.points_to_glasses_value)
         val logging = view.findViewById<MaterialSwitch>(R.id.logging_switch)
         val saveEach = view.findViewById<MaterialSwitch>(R.id.save_each_switch)
 
@@ -109,6 +112,7 @@ class SettingsSheet : BottomSheetDialogFragment() {
         view.findViewById<View>(R.id.frame_rate_row).setOnClickListener { chooseFrameRate() }
         view.findViewById<View>(R.id.bitrate_row).setOnClickListener { chooseBitrate() }
         view.findViewById<View>(R.id.keyframe_row).setOnClickListener { chooseKeyframeInterval() }
+        view.findViewById<View>(R.id.points_to_glasses_row).setOnClickListener { choosePointsToGlasses() }
     }
 
     override fun onDestroyView() {
@@ -145,6 +149,7 @@ class SettingsSheet : BottomSheetDialogFragment() {
         frameRateValue.text = getString(R.string.choice_fps, settings.stream.fps)
         bitrateValue.text = getString(R.string.choice_mbps, SettingsText.megabitsPerSecond(settings.stream.bitrateBps))
         keyframeValue.text = getString(R.string.choice_seconds, SettingsText.seconds(settings.stream.keyframeIntervalMs))
+        pointsToGlassesValue.text = getString(R.string.choice_points, SettingsText.thousands(settings.pointsToGlasses))
     }
 
     /** The sizes the connected glasses are calibrated at, or why there are none to list. */
@@ -210,6 +215,14 @@ class SettingsSheet : BottomSheetDialogFragment() {
         val items = choices.map { getString(R.string.choice_seconds, SettingsText.seconds(it)) }
         choose(R.string.setting_keyframe_interval, items, choices.indexOf(settings.stream.keyframeIntervalMs)) { which ->
             change(settings.copy(stream = settings.stream.copy(keyframeIntervalMs = choices[which])))
+        }
+    }
+
+    private fun choosePointsToGlasses() {
+        val choices = ReconSettings.POINTS_TO_GLASSES_CHOICES
+        val items = choices.map { getString(R.string.choice_points, SettingsText.thousands(it)) }
+        choose(R.string.setting_points_to_glasses, items, choices.indexOf(settings.pointsToGlasses)) { which ->
+            change(settings.copy(pointsToGlasses = choices[which]))
         }
     }
 
