@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">InmoGlassStreamer</string>
+    <string name="app_name">3DRecon</string>
     <string name="status_waiting">Looking for the phone…</string>
     <string name="status_no_receiver">No paired phone is running the receiver</string>
     <string name="status_no_paired">Pair the phone in Bluetooth settings</string>
