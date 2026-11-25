@@ -12,8 +12,10 @@ depth, so it can't start, however slowly you turn.
 2. **Face a textured surface** (shelves, posters, furniture, a cluttered desk; not a plain wall, a window or
    blinds), press Start, and **walk a few steps slowly**. The banner reads "Walk a few steps slowly to start
    tracking".
-3. **Keep moving** until "Measuring scale: keep moving" clears. The scale settles about 7–9 s after Start;
-   fusion opens then, and the model starts to grow.
+3. **Keep moving** until "Measuring scale: keep moving" clears. Since 2026-11-22 the scale only settles on 10
+   reliable samples taken once the camera has moved about half the distance to the scene (0.5 map units
+   from where tracking started): from about 17 s on EuRoC to 1.5–2 minutes on head-worn replays. If you barely
+   move, it may never settle. Fusion opens when it settles, and the model starts to grow.
 4. **Move slowly and avoid fast head turns.** Turn smoothly: a fast turn can lose tracking.
 5. If the banner reads **"Tracking lost: go back to a place you already scanned"**, walk back to a part of the
    room the model already has. When ORB-SLAM3 recognises it, it merges the new map into the model's map and

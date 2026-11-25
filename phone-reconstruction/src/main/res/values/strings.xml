@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">Room Reconstruction</string>
+    <string name="app_name">3DRecon</string>
 
     <string name="empty_state">Press Start to build a model of the room.</string>
     <string name="input_connected">Input: Mac recording over USB · connected</string>

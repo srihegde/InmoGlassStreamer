@@ -26,3 +26,5 @@ phone-reconstruction/src/main/cpp/slam/third_party/
 phone-reconstruction/src/main/assets/ORBvoc.bin*
 # EuRoC MAV data (the sequences live in ~/datasets/euroc; tests copy segments here)
 phone-reconstruction/src/androidTest/assets/euroc/
+# Design notes, plans and the evaluation report: kept locally, not in git
+/docs/

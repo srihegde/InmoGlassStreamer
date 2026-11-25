@@ -1,7 +1,7 @@
 # Replay tools
 
 These Mac tools turn a public dataset into a `.stream` recording in the glasses' wire format, then
-play it to the Room Reconstruction app on the phone in real time. The Mac plays the glasses' role, so
+play it to the 3DRecon app on the phone in real time. The Mac plays the glasses' role, so
 the app can be tried and measured without the glasses. A TUM RGB-D sequence gives video and camera
 poses (project 1); EuRoC and OpenLORIS-Scene give video and IMU, with ground truth to score the
 phone's own tracking against (project 2). For captures with the glasses themselves, their run folders and
@@ -53,7 +53,7 @@ that file to check that the app shows "This input doesn't send camera poses".
 
 ## Replaying
 
-1. Start Room Reconstruction on the phone. It listens on port 8765, on the loopback interface only.
+1. Start 3DRecon on the phone. It listens on port 8765, on the loopback interface only.
 2. Run the replay:
 
    ```sh

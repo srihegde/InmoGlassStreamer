@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Lets Room Reconstruction run on an Apple-silicon Mac's emulator. See README.md.
+# Lets the 3DRecon phone app run on an Apple-silicon Mac's emulator. See README.md.
 # Builds libsvehide.so if needed, then points the app's launch at it. Emulator only.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
