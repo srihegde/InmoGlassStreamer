@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Launcher icon foreground: smart glasses with a point-cloud cube floating above them, for what the
+     app does (stream the room to the phone, then show its 3D model in AR). Kept inside the adaptive
+     icon's 66 dp safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Cube faces, faintly filled so it reads as a solid. -->
+    <path
+        android:fillColor="#4FD1FF"
+        android:fillAlpha="0.35"
+        android:pathData="M54,32L66,38L54,44L42,38Z" />
+    <path
+        android:fillColor="#4FD1FF"
+        android:fillAlpha="0.2"
+        android:pathData="M42,38L54,44L54,56L42,50Z" />
+    <path
+        android:fillColor="#4FD1FF"
+        android:fillAlpha="0.12"
+        android:pathData="M54,44L66,38L66,50L54,56Z" />
+
+    <!-- Cube edges as points: the corners and the middle of each edge. -->
+    <path
+        android:fillColor="#4FD1FF"
+        android:pathData="M52.2,32a1.8,1.8 0,1 0,3.6 0a1.8,1.8 0,1 0,-3.6 0
+            M64.2,38a1.8,1.8 0,1 0,3.6 0a1.8,1.8 0,1 0,-3.6 0
+            M52.2,44a1.8,1.8 0,1 0,3.6 0a1.8,1.8 0,1 0,-3.6 0
+            M40.2,38a1.8,1.8 0,1 0,3.6 0a1.8,1.8 0,1 0,-3.6 0
+            M40.2,50a1.8,1.8 0,1 0,3.6 0a1.8,1.8 0,1 0,-3.6 0
+            M52.2,56a1.8,1.8 0,1 0,3.6 0a1.8,1.8 0,1 0,-3.6 0
+            M64.2,50a1.8,1.8 0,1 0,3.6 0a1.8,1.8 0,1 0,-3.6 0" />
+    <path
+        android:fillColor="#4FD1FF"
+        android:pathData="M58.8,35a1.2,1.2 0,1 0,2.4 0a1.2,1.2 0,1 0,-2.4 0
+            M58.8,41a1.2,1.2 0,1 0,2.4 0a1.2,1.2 0,1 0,-2.4 0
+            M46.8,41a1.2,1.2 0,1 0,2.4 0a1.2,1.2 0,1 0,-2.4 0
+            M46.8,35a1.2,1.2 0,1 0,2.4 0a1.2,1.2 0,1 0,-2.4 0
+            M40.8,44a1.2,1.2 0,1 0,2.4 0a1.2,1.2 0,1 0,-2.4 0
+            M52.8,50a1.2,1.2 0,1 0,2.4 0a1.2,1.2 0,1 0,-2.4 0
+            M64.8,44a1.2,1.2 0,1 0,2.4 0a1.2,1.2 0,1 0,-2.4 0
+            M46.8,53a1.2,1.2 0,1 0,2.4 0a1.2,1.2 0,1 0,-2.4 0
+            M58.8,53a1.2,1.2 0,1 0,2.4 0a1.2,1.2 0,1 0,-2.4 0" />
+
+    <!-- The glasses: two lenses, the bridge and the temples. -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3"
+        android:strokeLineJoin="round"
+        android:strokeLineCap="round"
+        android:pathData="M37,62h9a5,5 0,0 1,5 5v3a5,5 0,0 1,-5 5h-9a5,5 0,0 1,-5 -5v-3a5,5 0,0 1,5 -5z
+            M62,62h9a5,5 0,0 1,5 5v3a5,5 0,0 1,-5 5h-9a5,5 0,0 1,-5 -5v-3a5,5 0,0 1,5 -5z
+            M51,66q3,-3 6,0
+            M32,65l-7,-2
+            M76,65l7,-2" />
+</vector>
