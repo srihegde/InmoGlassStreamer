@@ -12,14 +12,28 @@ import com.example.reconstruction.pipeline.Keyframe
  * with their depth, at most [maxKept] (the oldest goes first); keyframes of a map that is no longer the
  * one followed are dropped. When the scale settles, the kept keyframes and the one that settled it are
  * fused, then each later keyframe at once. Every keyframe is fused at its map-unit pose with the
- * translation multiplied by the map's scale at that moment (the running median, which follows a slow
- * drift; geometry already fused isn't rescaled).
+ * translation multiplied by the map's scale at that moment (the running median of the samples that agree
+ * with it, see [DepthScale]; geometry already fused isn't rescaled).
+ *
+ * Once settled, a keyframe whose own sample disagrees with the scale is dropped: its depth doesn't fit the
+ * map. While the scale is uncertain ([MapScale.scaleUncertain]) the other keyframes are kept as before it
+ * settled, and fused when it is restored.
+ *
+ * A sample that isn't [DepthScale.Measurement.reliable] isn't counted: its keyframe goes on as one without a
+ * sample. Each sample goes with the camera's distance from its map's origin (in map units: ORB-SLAM3 puts a
+ * map's origin at its first keyframe), which [DepthScale] needs before it settles.
+ *
+ * Every keyframe's sample is reported to [onSample], for scale-samples.csv.
  *
  * A keyframe without a [Keyframe.track] (not from the camera-only tracker) is fused as it is. When the
  * capture ends before the scale settles, the kept keyframes are dropped ([dropHeld]). Called on the
  * reconstruction's worker only, or once it is idle for good.
  */
-class DepthScaleHold(private val scale: MapScale, private val maxKept: Int = MAX_KEPT) : FusionHold {
+class DepthScaleHold(
+    private val scale: MapScale,
+    private val maxKept: Int = MAX_KEPT,
+    private val onSample: (ScaleSampleRecord) -> Unit = {},
+) : FusionHold {
     private val kept = ArrayDeque<FusionHold.Ready>()
 
     @Volatile
@@ -29,8 +43,20 @@ class DepthScaleHold(private val scale: MapScale, private val maxKept: Int = MAX
     override fun afterDepth(ready: FusionHold.Ready): FusionHold.Release {
         val k = ready.keyframe
         val track = k.track ?: return FusionHold.Release(listOf(ready))
-        val sample = DepthScale.sample(track.points, ready.metricDepth, ready.input.framing, ready.input.intrinsics.width)
-        val settledNow = sample != null && scale.addSample(track.token, sample)
+        val measured = DepthScale.measure(track.points, ready.metricDepth, ready.input.framing, ready.input.intrinsics.width)
+        val sample = measured.sample
+        val travel = track.rawPose.position.norm()
+        val result = if (measured.reliable) scale.addSample(track.token, sample!!, travel) else null
+        val settledNow = result?.releases == true
+        onSample(
+            if (result != null) {
+                ScaleSampleRecord(k.timestampUs, result.mapId, measured.points, sample, measured.spread, travel, result.outcome, result.scale)
+            } else {
+                val mapId = scale.mapOf(track.token)
+                val outcome = if (sample == null) ScaleOutcome.NO_SAMPLE else ScaleOutcome.UNRELIABLE
+                ScaleSampleRecord(k.timestampUs, mapId, measured.points, sample, measured.spread, travel, outcome, mapId?.let { scale.scale })
+            },
+        )
         var dropped = 0
         // Keyframes of a map that was given up on will never get a scale.
         while (kept.isNotEmpty() && !scale.isCurrent(kept.first().keyframe.track!!.token)) {
@@ -38,6 +64,10 @@ class DepthScaleHold(private val scale: MapScale, private val maxKept: Int = MAX
             dropped++
         }
         held = kept.size
+        if (result?.outcome == ScaleOutcome.DISAGREED || result?.outcome == ScaleOutcome.UNCERTAIN) {
+            Log.i(TAG, "Keyframe at ${k.timestampUs} us: scale sample $sample disagrees with the map's ${scale.scale}; not fused")
+            return FusionHold.Release(emptyList(), dropped + 1)
+        }
         val s = scale.scaleFor(track.token)
         Log.i(
             TAG,
@@ -82,3 +112,20 @@ class DepthScaleHold(private val scale: MapScale, private val maxKept: Int = MAX
         const val MAX_KEPT = 20
     }
 }
+
+/**
+ * One keyframe's scale sample, for scale-samples.csv: its frame time ([ptsUs]), the map it counted for ([mapId],
+ * null if none), the tracked points with a usable depth ([points]), the [sample] (null with too few points) and
+ * the spread of its ratios ([spread]), the camera's distance from its map's origin in map units ([travel]), what
+ * it did ([outcome]), and the map's scale after it ([scale], null until settled).
+ */
+data class ScaleSampleRecord(
+    val ptsUs: Long,
+    val mapId: Int?,
+    val points: Int,
+    val sample: Double?,
+    val spread: Double?,
+    val travel: Double,
+    val outcome: ScaleOutcome,
+    val scale: Double?,
+)

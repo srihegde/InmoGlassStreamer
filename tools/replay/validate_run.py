@@ -61,6 +61,15 @@ CSV_HEADERS = {
     "utilization.csv": "phoneNs,cpuApp,memAppBytes,thermalStatus,thermalHeadroom,gpu",
     "events.csv": "phoneNs,event,detail",
 }
+# CSVs a run folder may have: older runs don't. scale-samples.csv (2026-11-22): one row per camera-only keyframe.
+OPTIONAL_CSV_HEADERS = {
+    "scale-samples.csv": "phoneNs,ptsUs,mapId,points,sample,spread,travel,outcome,scale",
+}
+# What a scale sample did, as the phone's ScaleOutcome names it in scale-samples.csv.
+SCALE_OUTCOMES = (
+    "no_sample", "unreliable", "ignored", "waiting", "measuring", "settled", "agreed", "disagreed", "uncertain", "restored",
+    "carryover_check",
+)  # fmt: skip
 # A view folder's CSVs: events.csv is the run folder's (see CSV_HEADERS), render_fps.csv is its own.
 VIEW_CSV_HEADERS = {
     "events.csv": CSV_HEADERS["events.csv"],
@@ -100,6 +109,7 @@ _ROW_COUNT_KEYS = {
     "model-updates.csv": "modelUpdateRows",
     "utilization.csv": "utilizationRows",
     "events.csv": "eventRows",
+    "scale-samples.csv": "scaleSampleRows",
 }
 
 # The phone's timing stages for one frame, in the order a frame passes them.
@@ -164,6 +174,40 @@ def _scale(text):
     return value
 
 
+def _optional_int(text):
+    """An integer cell that may be empty."""
+    return text if text == "" else int(text)
+
+
+def _optional_non_negative(text):
+    """A number cell that may be empty, and is otherwise finite and not negative."""
+    if text == "":
+        return text
+    value = float(text)
+    if not (math.isfinite(value) and value >= 0):
+        raise ValueError(f"{text!r} is not a number of at least 0")
+    return value
+
+
+def _non_negative(text):
+    """A finite number of at least 0."""
+    value = float(text)
+    if not (math.isfinite(value) and value >= 0):
+        raise ValueError(f"{text!r} is not a number of at least 0")
+    return value
+
+
+def _scale_outcome(text):
+    if text not in SCALE_OUTCOMES:
+        raise ValueError(f"unknown outcome {text!r}")
+    return text
+
+
+# The optional CSVs' rows, checked when the file is there.
+_OPTIONAL_ROW_SCHEMAS = {
+    "scale-samples.csv": (int, int, _optional_int, int, _scale, _optional_non_negative, _non_negative, _scale_outcome, _scale),
+}
+
 _PIPELINE_ROW_SCHEMAS = {
     "poses.csv": (int,) + (str,) * 10 + (_scale,),
     "model-updates.csv": (int,) * 4,
@@ -225,6 +269,9 @@ def validate(run_dir) -> dict:
     tables = {}
     for name in CSV_HEADERS:
         tables[name] = _read_csv(run_dir, name, report)
+    for name in OPTIONAL_CSV_HEADERS:
+        if (run_dir / name).exists():
+            tables[name] = _read_csv(run_dir, name, report, OPTIONAL_CSV_HEADERS)
     _check_row_shapes(tables, record_only, report)
 
     entries = _read_stream(run_dir, report)
@@ -593,6 +640,7 @@ def _read_csv(run_dir, name, report, headers=CSV_HEADERS, count_keys=_ROW_COUNT_
 def _check_row_shapes(tables, record_only, report):
     """Every row of the CSVs that have a schema has its cells, each in its type."""
     schemas = dict(_ROW_SCHEMAS)
+    schemas.update({name: schema for name, schema in _OPTIONAL_ROW_SCHEMAS.items() if name in tables})
     if not record_only:
         schemas.update(_PIPELINE_ROW_SCHEMAS)
         schemas.update({name: _LEGACY_ROW_SCHEMAS[name] for name in report.legacy if name in _LEGACY_ROW_SCHEMAS})

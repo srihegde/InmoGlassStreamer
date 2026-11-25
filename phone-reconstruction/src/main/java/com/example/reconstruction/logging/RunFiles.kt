@@ -11,6 +11,7 @@ enum class LogKind(val file: String, val header: String) {
     MODEL("model-updates.csv", "phoneNs,ptsUs,pointsAdded,pointsTotal"),
     UTILIZATION("utilization.csv", "phoneNs,cpuApp,memAppBytes,thermalStatus,thermalHeadroom,gpu"),
     EVENTS("events.csv", "phoneNs,event,detail"),
+    SCALE_SAMPLES("scale-samples.csv", "phoneNs,ptsUs,mapId,points,sample,spread,travel,outcome,scale"),
 }
 
 /** The phone's timing stages for a frame, in the order a frame passes them, by their names in phone-timing.csv. */

@@ -42,17 +42,29 @@ class FrameTrack(val rawPose: Pose, val points: FloatArray, val token: Int, val 
  * keyframes are fused; if not, the map is given up on for good ([carryoverRejected]): its held and later
  * keyframes are dropped.
  *
+ * Once settled, the scale can become uncertain: its latest samples disagree with it ([DepthScale.uncertain]).
+ * Meanwhile [scaleFor] is null, so keyframes are held as while the scale settled, until agreeing samples
+ * make it certain again ([ScaleOutcome.RESTORED]); [scaleUncertain] tells the tracker's policy.
+ *
  * [onSettled] hears when the scale settles, and [onCarryover] when a carry-over is checked (the ratio, and
  * whether it was accepted), for the run log, on the reconstruction's worker. Thread-safe.
  */
 class MapScale(
     private val onSettled: (scale: Double, samples: Int) -> Unit = { _, _ -> },
     private val onCarryover: (ratio: Double, accepted: Boolean) -> Unit = { _, _ -> },
+    newDepthScale: () -> DepthScale = ::DepthScale,
 ) {
+    /**
+     * What a keyframe's scale sample did ([outcome]), for scale-samples.csv: the map it counted for ([mapId],
+     * null if ignored), the map's scale after it ([scale], null until settled), and whether keyframes held for
+     * a scale can be fused now ([releases]: the scale settled, a carry-over check passed, or it was restored).
+     */
+    data class SampleResult(val outcome: ScaleOutcome, val mapId: Int?, val scale: Double?, val releases: Boolean)
+
     /** One map's scale, for run.json: its id, how many samples it had, and its scale at the end (null if it never settled). */
     data class MapRecord(val mapId: Int, val samples: Int, val finalScale: Double?)
 
-    private val depthScale = DepthScale()
+    private val depthScale = newDepthScale()
     private var generation = 0
     private var mapId: Int? = null
     private var mapGeneration = 0 // the tracker generation the followed map belongs to
@@ -67,6 +79,9 @@ class MapScale(
 
     /** Whether a carry-over is being checked: keyframes are held meanwhile. */
     val checkingCarryover: Boolean @Synchronized get() = carried != null
+
+    /** Whether the locked map's scale is uncertain: keyframes are held meanwhile. */
+    val scaleUncertain: Boolean @Synchronized get() = locked && !rejected && depthScale.uncertain
 
     /** Whether the scale has settled and the map is locked. */
     val isLocked: Boolean @Synchronized get() = locked
@@ -156,36 +171,48 @@ class MapScale(
     @Synchronized
     fun isCurrent(token: Int): Boolean = mapId != null && token == this.token && !rejected
 
+    /** The id of the map of [token], if it is the one followed. */
+    @Synchronized
+    fun mapOf(token: Int): Int? = if (isCurrent(token)) mapId else null
+
     /**
-     * A keyframe's scale [sample] for the map of [token]; true if it settled the scale (and locked the map)
-     * now, or made a carry-over check pass, so the held keyframes can be fused.
+     * A keyframe's scale [sample] for the map of [token], taken [travel] map units from the map's origin, and
+     * what it did (see [SampleResult]). Settling the scale locks the map.
      */
-    fun addSample(token: Int, sample: Double): Boolean {
+    fun addSample(token: Int, sample: Double, travel: Double): SampleResult {
         var checked: Pair<Double, Boolean>? = null
-        val settled = synchronized(this) {
-            if (!isCurrent(token)) return false
+        val result = synchronized(this) {
+            if (!isCurrent(token)) return SampleResult(ScaleOutcome.IGNORED, null, null, false)
             val c = carried
             if (c != null) {
                 carryoverSamples += sample
-                if (carryoverSamples.size < CARRYOVER_SAMPLES) return false
+                if (carryoverSamples.size < CARRYOVER_SAMPLES) return SampleResult(ScaleOutcome.CARRYOVER_CHECK, mapId, null, false)
                 val ratio = median(carryoverSamples) / c
                 val accepted = ratio in CARRYOVER_MIN_RATIO..CARRYOVER_MAX_RATIO
                 checked = ratio to accepted
-                if (accepted) carryoverSamples.forEach { depthScale.add(it) } else rejected = true
+                // The map is settled, so how far its samples were taken doesn't matter.
+                if (accepted) carryoverSamples.forEach { depthScale.take(it, Double.POSITIVE_INFINITY) } else rejected = true
                 carried = null
                 carryoverSamples.clear()
-                accepted
+                SampleResult(ScaleOutcome.CARRYOVER_CHECK, mapId, depthScale.scale, accepted)
             } else {
-                depthScale.add(sample).also { if (it) locked = true }
+                val outcome = depthScale.take(sample, travel)
+                if (outcome == ScaleOutcome.SETTLED) locked = true
+                val releases = outcome == ScaleOutcome.SETTLED || outcome == ScaleOutcome.RESTORED
+                SampleResult(outcome, mapId, depthScale.scale, releases)
             }
         }
-        checked?.let { (ratio, accepted) -> onCarryover(ratio, accepted) } ?: run { if (settled) onSettled(depthScale.scale ?: sample, depthScale.samples) }
-        return settled
+        checked?.let { (ratio, accepted) -> onCarryover(ratio, accepted) }
+            ?: run { if (result.outcome == ScaleOutcome.SETTLED) onSettled(result.scale ?: sample, depthScale.samples) }
+        return result
     }
 
-    /** The settled scale for the map of [token]; null before it settles, while a carry-over is checked, or for another map. */
+    /**
+     * The settled scale for the map of [token]; null before it settles, while a carry-over is checked, while
+     * the scale is uncertain, or for another map.
+     */
     @Synchronized
-    fun scaleFor(token: Int): Double? = if (isCurrent(token) && carried == null) depthScale.scale else null
+    fun scaleFor(token: Int): Double? = if (isCurrent(token) && carried == null && !depthScale.uncertain) depthScale.scale else null
 
     /** Holding the lock: the followed map, if any, goes into the records and a new one starts. */
     private fun forgetMap() {

@@ -49,6 +49,7 @@ Wall time appears only in run.json (`start.wallClock`, `end.wallClock`, ISO 8601
 | `model-updates.csv` | Every keyframe fused into the model |
 | `utilization.csv` | About once a second: the phone app's CPU, memory and thermal state |
 | `events.csv` | Everything else that happened: connections, phases, the glasses' capture status, the fusion gate, failures |
+| `scale-samples.csv` | Camera-only: every keyframe's depth-scale sample and what it did (other runs have only the header; absent before 2026-11-22, and the validator checks it only when present) |
 
 A file only gets rows from the run's Start until its log ends (after the last keyframes are fused, a little
 after Stop). The exception is the start of `stream.bin`: the connection's set-up messages that arrived before
@@ -181,6 +182,29 @@ both.
 `phoneNs,ptsUs,pointsAdded,pointsTotal`: when each keyframe's fusion reached the model (phone clock), its frame,
 and the points it added (negative if fewer) and the model's total.
 
+### scale-samples.csv
+
+`phoneNs,ptsUs,mapId,points,sample,spread,travel,outcome,scale`: one row per keyframe of a camera-only capture, when
+its depth was ready (phone clock). `ptsUs` is the keyframe's frame and `mapId` the map its sample counted for (empty
+if none). `points` is how many tracked map points had a usable model depth, `sample` the median of model depth over
+map depth at them (empty with fewer than 30), and `spread` the median absolute deviation of those ratios over
+their median. `travel` is the camera's distance from its map's origin in map units (ORB-SLAM3 puts the origin at the
+map's first keyframe). `scale` is the map's scale after the sample (empty until it settles). `outcome`:
+
+| Outcome | What the sample did |
+|---|---|
+| `no_sample` | Too few points: no sample |
+| `unreliable` | Under 100 points, or a spread over 0.25: not counted, and the keyframe goes on as one without a sample |
+| `ignored` | Not the map being measured (or one given up on) |
+| `waiting` | Taken under 0.5 map units from the map's origin, before the scale settled: not counted (early map points are triangulated over a short baseline and read low) |
+| `measuring` | Counted toward settling the scale |
+| `settled` | Settled it: 10 or more of the latest 20 counted samples, whose spread is under 10% (`scale_settled` in events.csv) |
+| `agreed` | Within a factor of 1.5 of the settled scale: joined the samples whose median is the scale (every agreeing sample since it settled) |
+| `disagreed` | Outside that: left out of the median, and the keyframe isn't fused |
+| `uncertain` | The third disagreeing sample in a row: the scale is uncertain (`scale_uncertain`), so fusion waits |
+| `restored` | The second agreeing sample in a row while uncertain: fusion goes on (`scale_restored`) |
+| `carryover_check` | Taken while a carried-over map's scale is checked (see `carryover_checked`) |
+
 ### utilization.csv
 
 `phoneNs,cpuApp,memAppBytes,thermalStatus,thermalHeadroom,gpu`: the phone app's CPU time over the time since
@@ -203,6 +227,8 @@ apps read the total CPU or the NPU.
 | `fusion_gate` | The tracker's fusion gate: `WAITING_INIT`, `OPEN`, `PAUSED_LOST`, `PAUSED_NEW_MAP` (the tracker went on in a new map; it opens again if ORB-SLAM3 merges that map into the model's) |
 | `scale_measuring` | Camera-only: `true` when a map is tracked and its depth scale is being measured (the gate stays `WAITING_INIT`; the banner says "Measuring scale: keep moving"), `false` when that ends |
 | `scale_settled` | Camera-only: the map's depth scale settled, `<scale> after <n> samples`; its kept keyframes are fused and the gate opens |
+| `scale_uncertain` | Camera-only: 3 keyframe samples in a row disagreed with the settled scale (by more than a factor of 1.5), `sample <s>, scale <scale>`. The gate goes to `WAITING_INIT` and the banner says "Measuring scale: keep moving"; keyframes are kept as while the scale settles (those whose own sample disagrees are dropped) (from 2026-11-22) |
+| `scale_restored` | Camera-only: 2 samples in a row agreed with the scale again, `scale <scale>`; the kept keyframes are fused and the gate opens |
 | `map_merged` | ORB-SLAM3 merged the map it tracks into an earlier map: `<from>,<into>` (quoted), the two maps' ids; the merged map goes on as `<from>` |
 | `fusion_resumed` | Fusion opened again after a new map was merged into the model's map: `<mapId>`, the merged map's id, which is the model's map from then on |
 | `carryover_checked`, `carryover_rejected` | Camera-only: the model's map was merged into an earlier map and carried over in its own frame (its scale converted through the merge's Sim3). Fusion was held, with keyframes kept as while the scale settles and the banner saying "Measuring scale: keep moving", until 3 new depth-scale samples came. `<ratio>` is their median over the carried scale. Within [0.8, 1.25] the carry-over stands (`carryover_checked`): the held keyframes are fused and fusion goes on. Otherwise (`carryover_rejected`) fusion stops for good and the held keyframes count as skipped |

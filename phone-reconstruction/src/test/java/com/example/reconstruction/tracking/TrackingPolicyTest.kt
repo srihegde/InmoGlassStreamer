@@ -172,7 +172,7 @@ class TrackingPolicyTest {
         val g = scale.restart()
         val policy = TrackingPolicy(scale = scale, generation = g)
         return results.mapIndexed { i, r ->
-            if (i == settle.first) repeat(5) { scale.addSample(scale.follow(g, settle.second)!!, 2.0) }
+            if (i == settle.first) repeat(5) { scale.addSample(scale.follow(g, settle.second)!!, 2.0, FAR_ENOUGH) }
             policy.update(r) to policy.measuringScale
         }
     }
@@ -183,7 +183,7 @@ class TrackingPolicyTest {
         assertEquals(
             listOf(w to false, w to true, w to false, w to true, FusionGate.OPEN to false, FusionGate.PAUSED_LOST to false, FusionGate.OPEN to false),
             cameraOnlyGates(
-                MapScale(), settle = 4 to 0,
+                MapScale(newDepthScale = ::quickDepthScale), settle = 4 to 0,
                 result(TrackState.NOT_INITIALISED),
                 result(TrackState.TRACKING),
                 result(TrackState.LOST),
@@ -201,7 +201,7 @@ class TrackingPolicyTest {
         assertEquals(
             listOf(w to true, w to false, w to false, w to true),
             cameraOnlyGates(
-                MapScale(), settle = 99 to 0,
+                MapScale(newDepthScale = ::quickDepthScale), settle = 99 to 0,
                 result(TrackState.TRACKING),
                 result(TrackState.LOST),
                 result(TrackState.LOST),
@@ -212,7 +212,7 @@ class TrackingPolicyTest {
 
     @Test
     fun cameraOnlyANewMapBeforeAnythingFusedBecomesTheMap() {
-        val scale = MapScale()
+        val scale = MapScale(newDepthScale = ::quickDepthScale)
         val w = FusionGate.WAITING_INIT
         assertEquals(
             listOf(w to true, w to false, w to true, FusionGate.OPEN to false),
@@ -232,7 +232,7 @@ class TrackingPolicyTest {
         assertEquals(
             listOf(FusionGate.WAITING_INIT, FusionGate.OPEN, FusionGate.PAUSED_NEW_MAP, FusionGate.PAUSED_NEW_MAP),
             cameraOnlyGates(
-                MapScale(), settle = 1 to 0,
+                MapScale(newDepthScale = ::quickDepthScale), settle = 1 to 0,
                 result(TrackState.TRACKING, mapId = 0),
                 result(TrackState.TRACKING, mapId = 0),
                 result(TrackState.NEW_MAP, mapId = 1),
@@ -247,7 +247,7 @@ class TrackingPolicyTest {
         assertEquals(
             listOf(FusionGate.WAITING_INIT, FusionGate.PAUSED_NEW_MAP, FusionGate.PAUSED_NEW_MAP),
             cameraOnlyGates(
-                MapScale(), settle = 1 to 0,
+                MapScale(newDepthScale = ::quickDepthScale), settle = 1 to 0,
                 result(TrackState.TRACKING, mapId = 0),
                 result(TrackState.NEW_MAP, mapId = 1),
                 result(TrackState.TRACKING, mapId = 1),
@@ -257,17 +257,17 @@ class TrackingPolicyTest {
 
     @Test
     fun cameraOnlyAMapResetInPlaceStartsItsScaleAgain() {
-        val scale = MapScale()
+        val scale = MapScale(newDepthScale = ::quickDepthScale)
         val g = scale.restart()
         val policy = TrackingPolicy(scale = scale, generation = g)
         policy.update(result(TrackState.TRACKING, mapId = 0))
         val before = scale.follow(g, 0)!!
-        repeat(4) { scale.addSample(before, 2.0) }
+        repeat(4) { scale.addSample(before, 2.0, FAR_ENOUGH) }
         // ORB-SLAM3 reset map 0: same id, a new first keyframe.
         assertEquals(FusionGate.WAITING_INIT, policy.update(result(TrackState.NEW_MAP, mapId = 0)))
         assertEquals(FusionGate.WAITING_INIT, policy.update(result(TrackState.TRACKING, mapId = 0)))
         assertFalse("the samples from before the reset don't count", scale.isCurrent(before))
-        assertFalse(scale.addSample(scale.follow(g, 0)!!, 2.0))
+        assertFalse(scale.addSample(scale.follow(g, 0)!!, 2.0, FAR_ENOUGH).releases)
         assertEquals(listOf(MapScale.MapRecord(0, 4, null), MapScale.MapRecord(0, 1, null)), scale.records)
     }
 
@@ -367,12 +367,12 @@ class TrackingPolicyTest {
     @Test
     fun cameraOnlyAMergeIntoAMapThatIsntTheLockedOneDoesntOpenTheGate() {
         // The policy and the map scale disagree on which map is the model's: unscaled poses mustn't be fused.
-        val scale = MapScale()
+        val scale = MapScale(newDepthScale = ::quickDepthScale)
         val g = scale.restart()
         val policy = TrackingPolicy(scale = scale, generation = g)
         policy.update(result(TrackState.TRACKING, mapId = 0))
         val token = scale.follow(g, 0)!!
-        repeat(5) { scale.addSample(token, 2.5) }
+        repeat(5) { scale.addSample(token, 2.5, FAR_ENOUGH) }
         policy.update(result(TrackState.TRACKING, mapId = 0))
         policy.update(result(TrackState.NEW_MAP, mapId = 1))
         scale.merged(g, 9, 0) // something else renamed the locked map meanwhile
@@ -382,12 +382,12 @@ class TrackingPolicyTest {
 
     @Test
     fun cameraOnlyAMergeIntoTheLockedMapResumesInItsFrameWithItsScale() {
-        val scale = MapScale()
+        val scale = MapScale(newDepthScale = ::quickDepthScale)
         val g = scale.restart()
         val policy = TrackingPolicy(scale = scale, generation = g)
         policy.update(result(TrackState.TRACKING, mapId = 0))
         val token = scale.follow(g, 0)!!
-        repeat(5) { scale.addSample(token, 2.5) }
+        repeat(5) { scale.addSample(token, 2.5, FAR_ENOUGH) }
         assertEquals(FusionGate.OPEN, policy.update(result(TrackState.TRACKING, mapId = 0)))
         assertEquals(FusionGate.PAUSED_NEW_MAP, policy.update(result(TrackState.NEW_MAP, mapId = 1)))
         assertNull("the new map isn't measured", scale.follow(g, 1))
@@ -408,7 +408,7 @@ class TrackingPolicyTest {
 
     @Test
     fun cameraOnlyAMergeBeforeTheScaleSettledStartsTheScaleAgain() {
-        val scale = MapScale()
+        val scale = MapScale(newDepthScale = ::quickDepthScale)
         val w = FusionGate.WAITING_INIT
         assertEquals(
             listOf(w to true, w to false, w to true, FusionGate.OPEN to false),
@@ -425,12 +425,12 @@ class TrackingPolicyTest {
 
     /** Camera-only: map 1 settled at 2.0 and is open; then it is carried over into map 0. */
     private fun carriedOver(): Triple<MapScale, TrackingPolicy, Int> {
-        val scale = MapScale()
+        val scale = MapScale(newDepthScale = ::quickDepthScale)
         val g = scale.restart()
         val policy = TrackingPolicy(scale = scale, generation = g)
         policy.update(result(TrackState.TRACKING, mapId = 1))
         val token = scale.follow(g, 1)!!
-        repeat(5) { scale.addSample(token, 2.0) }
+        repeat(5) { scale.addSample(token, 2.0, FAR_ENOUGH) }
         assertEquals(FusionGate.OPEN, policy.update(result(TrackState.TRACKING, mapId = 1)))
         assertEquals("held while the carried scale is checked", FusionGate.WAITING_INIT, policy.update(merged(from = 1, into = 0, keptFromFrame = true)))
         assertTrue("the banner says the scale is being measured", policy.measuringScale)
@@ -441,7 +441,7 @@ class TrackingPolicyTest {
     @Test
     fun cameraOnlyACarryOverOpensAgainOnceItsSamplesAgree() {
         val (scale, policy, token) = carriedOver()
-        repeat(3) { scale.addSample(token, 2.1) }
+        repeat(3) { scale.addSample(token, 2.1, FAR_ENOUGH) }
         assertEquals(FusionGate.OPEN, policy.update(result(TrackState.TRACKING, mapId = 1)))
         assertFalse(policy.measuringScale)
         assertFalse(policy.pausedForGood)
@@ -451,10 +451,29 @@ class TrackingPolicyTest {
     @Test
     fun cameraOnlyACarryOverWhoseSamplesDisagreePausesForGood() {
         val (scale, policy, token) = carriedOver()
-        repeat(3) { scale.addSample(token, 1.0) }
+        repeat(3) { scale.addSample(token, 1.0, FAR_ENOUGH) }
         assertEquals(FusionGate.PAUSED_NEW_MAP, policy.update(result(TrackState.TRACKING, mapId = 1)))
         assertTrue(policy.pausedForGood)
         assertFalse(policy.measuringScale)
         assertEquals(FusionGate.PAUSED_NEW_MAP, policy.update(merged(from = 2, into = 1)))
+    }
+
+    @Test
+    fun cameraOnlyAnUncertainScaleWaitsUntilItIsRestored() {
+        val scale = MapScale(newDepthScale = ::quickDepthScale)
+        val g = scale.restart()
+        val policy = TrackingPolicy(scale = scale, generation = g)
+        policy.update(result(TrackState.TRACKING, mapId = 0))
+        val token = scale.follow(g, 0)!!
+        repeat(5) { scale.addSample(token, 2.0, FAR_ENOUGH) }
+        assertEquals(FusionGate.OPEN, policy.update(result(TrackState.TRACKING, mapId = 0)))
+        repeat(3) { scale.addSample(token, 5.0, FAR_ENOUGH) }
+        assertEquals(FusionGate.WAITING_INIT, policy.update(result(TrackState.TRACKING, mapId = 0)))
+        assertTrue("the banner says the scale is being measured", policy.measuringScale)
+        assertFalse(policy.pausedForGood)
+        repeat(2) { scale.addSample(token, 2.0, FAR_ENOUGH) }
+        assertEquals(FusionGate.OPEN, policy.update(result(TrackState.TRACKING, mapId = 0)))
+        assertFalse(policy.measuringScale)
+        assertEquals("it never paused", 0, policy.fusionResumes)
     }
 }

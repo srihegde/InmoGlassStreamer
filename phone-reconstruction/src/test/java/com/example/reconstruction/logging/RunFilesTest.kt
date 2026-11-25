@@ -45,7 +45,7 @@ class RunFilesTest {
 
     @Test
     fun theFilesAndHeadersAreTheOnesTheValidatorExpects() {
-        // tools/replay/validate_run.py's CSV_HEADERS.
+        // tools/replay/validate_run.py's CSV_HEADERS and OPTIONAL_CSV_HEADERS.
         assertEquals("stream-index.csv", RunFiles.STREAM_INDEX)
         assertEquals("seq,type,phoneRecvNs,bytes", RunFiles.STREAM_INDEX_HEADER)
         assertEquals(
@@ -57,6 +57,7 @@ class RunFilesTest {
                 "model-updates.csv" to "phoneNs,ptsUs,pointsAdded,pointsTotal",
                 "utilization.csv" to "phoneNs,cpuApp,memAppBytes,thermalStatus,thermalHeadroom,gpu",
                 "events.csv" to "phoneNs,event,detail",
+                "scale-samples.csv" to "phoneNs,ptsUs,mapId,points,sample,spread,travel,outcome,scale",
             ),
             LogKind.values().associate { it.file to it.header },
         )

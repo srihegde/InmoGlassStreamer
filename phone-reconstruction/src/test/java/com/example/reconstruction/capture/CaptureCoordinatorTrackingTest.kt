@@ -23,6 +23,7 @@ import com.example.reconstruction.session.Phase
 import com.example.reconstruction.session.SessionController
 import com.example.reconstruction.session.StatusText
 import com.example.reconstruction.settings.ReconSettings
+import com.example.reconstruction.tracking.DepthScale
 import com.example.reconstruction.tracking.FusionGate
 import com.example.reconstruction.tracking.MapMerge
 import com.example.reconstruction.tracking.SlamFrame
@@ -31,6 +32,7 @@ import com.example.reconstruction.tracking.TrackResult
 import com.example.reconstruction.tracking.TrackState
 import com.example.reconstruction.tracking.Tracker
 import com.example.reconstruction.tracking.TrackingMode
+import com.example.reconstruction.tracking.quickDepthScale
 import com.example.reconstruction.video.DecodedFrame
 import com.example.reconstruction.video.FrameSink
 import com.example.reconstruction.viewer.SceneSnapshot
@@ -167,6 +169,7 @@ class CaptureCoordinatorTrackingTest {
         phoneCalibration: Calibration? = null,
         calibrationAvailable: Boolean = phoneCalibration != null,
         logging: CaptureLogging = CaptureLogging({ null }, System::nanoTime, { OffsetDateTime.of(2026, 10, 30, 20, 15, 0, 0, ZoneOffset.UTC) }, "unknown"),
+        depthScale: () -> DepthScale = ::quickDepthScale,
         openTracker: (Calibration, Int) -> Tracker,
     ) = CaptureCoordinator(
         { 5_000L }, controller, listener, mainThread, { depth }, { settings }, autostart = autostart,
@@ -189,6 +192,7 @@ class CaptureCoordinatorTrackingTest {
             results.release()
         },
         logging = logging,
+        depthScaleFactory = depthScale,
     ).also { coordinators += it }
 
     private lateinit var coordinator: CaptureCoordinator
@@ -818,11 +822,16 @@ class CaptureCoordinatorTrackingTest {
         trueScale: Double,
         merges: Map<Int, MapMerge> = emptyMap(),
         logging: CaptureLogging? = null,
+        depthScale: () -> DepthScale = ::quickDepthScale,
         script: (index: Int) -> Pair<TrackState, Int> = { TrackState.TRACKING to 0 },
     ): StreamSession {
         val settings = ReconSettings(trackingMode = TrackingMode.CAMERA, logging = logging != null)
         val open = { _: Calibration, _: Int -> FakeTracker(script).also { it.points = trackedPoints(trueScale); it.merges = merges; trackers += it } }
-        coordinator = if (logging == null) newCoordinator(controller, settings, openTracker = open) else newCoordinator(controller, settings, logging = logging, openTracker = open)
+        coordinator = if (logging == null) {
+            newCoordinator(controller, settings, depthScale = depthScale, openTracker = open)
+        } else {
+            newCoordinator(controller, settings, logging = logging, depthScale = depthScale, openTracker = open)
+        }
         val session = connectReplay()
         startTracking()
         return session
@@ -849,13 +858,13 @@ class CaptureCoordinatorTrackingTest {
         return DepthPreprocessor.toMetric(FloatArray(1) { 2f }, input.intrinsics)[0]
     }
 
-    /** 40 tracked points spread over the frame, at the map depth that makes the depth scale [trueScale]. */
+    /** 120 tracked points spread over the frame (a reliable sample needs 100), at the map depth that makes the depth scale [trueScale]. */
     private fun trackedPoints(trueScale: Double): FloatArray {
         val z = (fakeMetricDepth() / trueScale).toFloat()
-        return FloatArray(40 * 3) { i ->
+        return FloatArray(120 * 3) { i ->
             when (i % 3) {
-                0 -> 4f + (i / 3 % 8) * 7f
-                1 -> 4f + (i / 3 / 8) * 9f
+                0 -> 2f + (i / 3 % 12) * 5f
+                1 -> 2f + (i / 3 / 12) * 4.5f
                 else -> z
             }
         }
@@ -890,6 +899,54 @@ class CaptureCoordinatorTrackingTest {
         assertEquals(3.0, after.cameraToWorld!!.position.x, 1e-5)
         assertEquals("the view follows the metric pose", 3.5, scene.currentPose!!.position.x, 1e-5)
         assertTrue("no scale alignment: the poses' scale comes from the same depth", askedAlignment.isEmpty())
+    }
+
+    @Test
+    fun cameraOnlyWithTheRealRulesTheScaleSettlesOnTenSamplesTakenHalfAMapUnitFromTheOriginOrMore() {
+        cameraOnlyCapture(trueScale = 2.5, depthScale = ::DepthScale)
+        // Frame i is 0.2 i map units from the map's origin: keyframes 0 to 2 are under 0.5, 3 to 12 count.
+        for (i in 0..12) feed(i)
+        assertEquals("nothing fused while the scale settles", emptyList<Long>(), fusedXsCm())
+        assertEquals(CaptureBanner.MEASURING_SCALE, StatusText.captureBanner(controller.state))
+        feed(13)
+        assertEquals("every kept keyframe, at 2.5", (0..12).map { 50L * it }, fusedXsCm())
+        feed(14)
+        assertEquals(FusionGate.OPEN, controller.state.fusionGate)
+    }
+
+    @Test
+    fun cameraOnlyKeyframesThatDisagreeWithTheScaleAreLeftOutAndAnUncertainScaleWaitsAndEverySampleIsLogged() {
+        cameraOnlyCapture(trueScale = 2.5, logging = runLogging)
+        for (i in 0..6) feed(i)
+        assertEquals("settled at 2.5", listOf(0L, 50L, 100L, 150L, 200L, 250L), fusedXsCm())
+        // Frames tracked from now on have depth that disagrees with the map's scale: 7.5 against 2.5. Keyframe 6,
+        // tracked before, is still fused.
+        trackers.last().points = trackedPoints(7.5)
+        for (i in 7..10) feed(i)
+        assertEquals("keyframes 7 to 9 aren't fused", 7, fusedXsCm().size)
+        trackers.last().points = trackedPoints(2.5)
+        feed(11)
+        assertEquals("three in a row made the scale uncertain", FusionGate.WAITING_INIT, controller.state.fusionGate)
+        assertEquals(CaptureBanner.MEASURING_SCALE, StatusText.captureBanner(controller.state))
+        feed(12)
+        assertEquals("keyframe 11 agrees, but one doesn't restore it", 7, fusedXsCm().size)
+        feed(13)
+        assertEquals("restored: keyframes 11 and 12, at 2.5", listOf(0L, 50L, 100L, 150L, 200L, 250L, 300L, 550L, 600L), fusedXsCm())
+        feed(14)
+        assertEquals(FusionGate.OPEN, controller.state.fusionGate)
+        assertFalse(controller.state.measuringScale)
+        stopAndReadRunJson()
+
+        val samples = File(lastRunDir(), LogKind.SCALE_SAMPLES.file).readLines().drop(1).map { it.split(",") }
+        assertEquals(
+            List(4) { "measuring" } + listOf("settled", "agreed", "agreed", "disagreed", "disagreed", "uncertain", "disagreed", "agreed", "restored", "agreed"),
+            samples.take(14).map { it[7] },
+        )
+        assertEquals((0..13).map { ptsUs(it).toString() }, samples.take(14).map { it[1] })
+        assertEquals(7.5, samples[7][4].toDouble(), 1e-3)
+        assertEquals("the map's scale stays at 2.5", 2.5, samples[9][8].toDouble(), 1e-3)
+        val events = File(lastRunDir(), LogKind.EVENTS.file).readLines().drop(1).map { it.split(",")[1] }
+        assertEquals(listOf(CaptureLogging.SCALE_UNCERTAIN, CaptureLogging.SCALE_RESTORED), events.filter { it == CaptureLogging.SCALE_UNCERTAIN || it == CaptureLogging.SCALE_RESTORED })
     }
 
     @Test

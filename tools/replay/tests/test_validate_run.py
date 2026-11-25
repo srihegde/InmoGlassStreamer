@@ -808,3 +808,55 @@ def test_run_folders_still_validate(tmp_path):
     assert "view.json" not in report["files"]
     assert report["recordOnly"] is False
     assert validate(write_run(tmp_path / "rec", record_only=True))["ok"]
+
+
+# scale-samples.csv (2026-11-22): one row per camera-only keyframe. Older runs don't have the file.
+SCALE_SAMPLES_HEADER = "phoneNs,ptsUs,mapId,points,sample,spread,travel,outcome,scale"
+
+
+def write_scale_samples(run_dir, rows):
+    (run_dir / "scale-samples.csv").write_text("\n".join([SCALE_SAMPLES_HEADER, *rows]) + "\n")
+
+
+def test_a_run_without_scale_samples_still_passes(tmp_path):
+    report = validate(write_run(tmp_path / "run"))
+    assert report["ok"], report["failures"]
+    assert "scale-samples.csv" not in report["files"]
+
+
+def test_scale_samples_are_checked_and_counted(tmp_path):
+    run = write_run(tmp_path / "run")
+    write_scale_samples(run, [
+        "1000,33333,0,120,2.5,0.04,0.2,waiting,",
+        "1500,50000,0,130,2.4,0.05,0.6,measuring,",
+        "2000,66666,0,120,2.5,0.04,0.7,settled,2.5",
+        "2500,83333,0,12,,,0.8,no_sample,2.5",
+        "2700,90000,0,60,7.0,0.4,0.8,unreliable,2.5",
+        "3000,99999,,80,2.0,0.1,0.3,ignored,",
+    ])  # fmt: skip
+    report = validate(run)
+    assert report["ok"], report["failures"]
+    assert report["files"]["scale-samples.csv"] == "ok"
+    assert report["counts"]["scaleSampleRows"] == 6
+
+
+def test_scale_samples_with_the_wrong_header_fail(tmp_path):
+    run = write_run(tmp_path / "run")
+    (run / "scale-samples.csv").write_text("phoneNs,ptsUs\n")
+    assert_fails(validate(run), "scale-samples.csv header")
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        "1000,33333,0,120,2.5,0.04,0.6,sideways,2.5",
+        "1000,33333,0,120,2.5,0.04,0.6,settled",
+        "1000,x,0,120,2.5,0.04,0.6,settled,2.5",
+        "1000,33333,0,120,2.5,0.04,-1,settled,2.5",
+        "1000,33333,0,120,2.5,0.04,,settled,2.5",
+    ],
+)
+def test_a_malformed_scale_sample_fails(tmp_path, row):
+    run = write_run(tmp_path / "run")
+    write_scale_samples(run, [row])
+    assert_fails(validate(run), "scale-samples.csv has malformed rows")

@@ -15,6 +15,10 @@ import com.example.reconstruction.tracking.FrameTrack
 import com.example.reconstruction.tracking.FusionGate
 import com.example.reconstruction.tracking.MapMerge
 import com.example.reconstruction.tracking.MapScale
+import com.example.reconstruction.tracking.quickDepthScale
+import com.example.reconstruction.tracking.FAR_ENOUGH
+import com.example.reconstruction.tracking.ScaleOutcome
+import com.example.reconstruction.tracking.ScaleSampleRecord
 import com.example.reconstruction.tracking.TrackResult
 import com.example.reconstruction.tracking.TrackState
 import com.example.reconstruction.tracking.TrackerCounts
@@ -530,21 +534,53 @@ class CaptureLoggingTest {
     }
 
     @Test
+    fun aCameraOnlyRunLogsEveryScaleSample() {
+        val l = logging()
+        l.onConnected()
+        assertTrue(l.start(runId, on.copy(trackingMode = TrackingMode.CAMERA), recordOnly = false, calibration = CalibrationFixtures.calibration()))
+        l.onScaleSample(ScaleSampleRecord(ms(0), 3, 120, 2.5, 0.04, 0.6, ScaleOutcome.SETTLED, 2.5))
+        l.onScaleSample(ScaleSampleRecord(ms(1), 3, 12, null, null, 0.7, ScaleOutcome.NO_SAMPLE, 2.5))
+        l.onScaleSample(ScaleSampleRecord(ms(2), 3, 190, 6.0, 0.2, 0.8, ScaleOutcome.UNCERTAIN, 2.5))
+        l.onScaleSample(ScaleSampleRecord(ms(3), 3, 195, 2.6, 0.05, 0.9, ScaleOutcome.RESTORED, 2.55))
+        l.onScaleSample(ScaleSampleRecord(ms(4), null, 80, 2.0, 0.1, 0.3, ScaleOutcome.IGNORED, null))
+        l.finish(null)
+        l.close()
+
+        assertEquals(
+            listOf(
+                listOf(ms(0).toString(), "3", "120", "2.5", "0.04", "0.6", "settled", "2.5"),
+                listOf(ms(1).toString(), "3", "12", "", "", "0.7", "no_sample", "2.5"),
+                listOf(ms(2).toString(), "3", "190", "6.0", "0.2", "0.8", "uncertain", "2.5"),
+                listOf(ms(3).toString(), "3", "195", "2.6", "0.05", "0.9", "restored", "2.55"),
+                listOf(ms(4).toString(), "", "80", "2.0", "0.1", "0.3", "ignored", ""),
+            ),
+            rows(LogKind.SCALE_SAMPLES.file).map { it.drop(1) },
+        )
+        rows(LogKind.SCALE_SAMPLES.file).forEach { it[0].toLong() }
+        val events = rows(LogKind.EVENTS.file).map { it.drop(1) }.filter { it[0].startsWith("scale_") }
+        assertEquals(
+            listOf(listOf(CaptureLogging.SCALE_UNCERTAIN, "sample 6.0, scale 2.5"), listOf(CaptureLogging.SCALE_RESTORED, "scale 2.55")),
+            events,
+        )
+        assertEquals(5, runJson().getJSONObject("counts").getInt(LogKind.SCALE_SAMPLES.file))
+    }
+
+    @Test
     fun aCameraOnlyRunLogsItsScale() {
         val l = logging()
         l.onConnected()
         assertTrue(l.start(runId, on.copy(trackingMode = TrackingMode.CAMERA), recordOnly = false, calibration = CalibrationFixtures.calibration()))
         val raw = Pose(Vec3(0.1, 0.0, -0.5), Quat(1.0, 0.0, 0.0, 0.0))
         l.onTrackResult(ms(0), TrackResult(TrackState.TRACKING, raw, 3, 20.0))
-        val scale = MapScale(l::onScaleSettled)
+        val scale = MapScale(l::onScaleSettled, newDepthScale = ::quickDepthScale)
         val generation = scale.restart()
         // A first map that never settled, then the one that did.
-        scale.addSample(scale.follow(generation, 2)!!, 1.0)
+        scale.addSample(scale.follow(generation, 2)!!, 1.0, FAR_ENOUGH)
         val token = scale.follow(generation, 3)!!
         now.addAndGet(4_000_000_000L)
-        repeat(5) { scale.addSample(token, 2.5) }
+        repeat(5) { scale.addSample(token, 2.5, FAR_ENOUGH) }
         l.onTrackResult(ms(1), TrackResult(TrackState.TRACKING, FrameTrack.scaled(raw, 2.5), 3, 20.0, scale = 2.5))
-        scale.addSample(token, 2.5)
+        scale.addSample(token, 2.5, FAR_ENOUGH)
         l.finish(null, tracker = TrackerCounts(), mode = TrackingMode.CAMERA, scale = scale)
         l.close()
 

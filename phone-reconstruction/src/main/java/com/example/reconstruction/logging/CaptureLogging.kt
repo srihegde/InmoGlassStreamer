@@ -12,6 +12,8 @@ import com.example.reconstruction.settings.ReconSettings
 import com.example.reconstruction.tracking.FusionGate
 import com.example.reconstruction.tracking.MapMerge
 import com.example.reconstruction.tracking.MapScale
+import com.example.reconstruction.tracking.ScaleOutcome
+import com.example.reconstruction.tracking.ScaleSampleRecord
 import com.example.reconstruction.tracking.TrackResult
 import com.example.reconstruction.tracking.TrackState
 import com.example.reconstruction.tracking.TrackerCounts
@@ -230,6 +232,26 @@ class CaptureLogging(
         val now = nanoClock()
         if (r.scaleSettledNs == null) r.scaleSettledNs = now
         r.line(LogKind.EVENTS, "$now,$SCALE_SETTLED,${RunFiles.csvCell("$scale after $samples samples")}")
+    }
+
+    /**
+     * Camera-only: a keyframe's depth scale sample and what it did, for scale-samples.csv; the scale becoming
+     * uncertain or certain again also goes into events.csv.
+     */
+    fun onScaleSample(record: ScaleSampleRecord) {
+        val r = current ?: return
+        val now = nanoClock()
+        val cells = listOf(
+            now.toString(), record.ptsUs.toString(), record.mapId?.toString().orEmpty(), record.points.toString(),
+            record.sample?.toString().orEmpty(), record.spread?.toString().orEmpty(), record.travel.toString(), record.outcome.csv,
+            record.scale?.toString().orEmpty(),
+        )
+        r.line(LogKind.SCALE_SAMPLES, cells.joinToString(","))
+        when (record.outcome) {
+            ScaleOutcome.UNCERTAIN -> r.line(LogKind.EVENTS, "$now,$SCALE_UNCERTAIN,${RunFiles.csvCell("sample ${record.sample}, scale ${record.scale}")}")
+            ScaleOutcome.RESTORED -> r.line(LogKind.EVENTS, "$now,$SCALE_RESTORED,${RunFiles.csvCell("scale ${record.scale}")}")
+            else -> Unit
+        }
     }
 
     /** ORB-SLAM3 merged the tracked map into an earlier one, for events.csv (`<from>,<into>`) and run.json. */
@@ -468,6 +490,8 @@ class CaptureLogging(
         const val FUSION_GATE = "fusion_gate"
         const val SCALE_MEASURING = "scale_measuring"
         const val SCALE_SETTLED = "scale_settled"
+        const val SCALE_UNCERTAIN = "scale_uncertain"
+        const val SCALE_RESTORED = "scale_restored"
         const val MAP_MERGED = "map_merged"
         const val FUSION_RESUMED = "fusion_resumed"
         const val FUSION_STOPPED = "fusion_stopped"

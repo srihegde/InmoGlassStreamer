@@ -503,7 +503,7 @@ class TrackingPipelineTest {
     fun cameraOnlyWaitsForTheScaleThenScalesThePoses() {
         val tracker = ScriptedTracker { TrackState.TRACKING to 0 }
         tracker.points = floatArrayOf(1f, 2f, 3f)
-        val scale = MapScale()
+        val scale = MapScale(newDepthScale = ::quickDepthScale)
         val g = scale.restart()
         val p = pipeline(tracker, scale = scale, generation = g, up = WorldUp(identity4))
         feedInTurn(p, 0..2)
@@ -517,7 +517,7 @@ class TrackingPipelineTest {
         assertEquals(1.0, kept.rawPose.position.x, 1e-9)
         assertEquals(listOf(1f, 2f, 3f), kept.points.toList())
 
-        repeat(5) { scale.addSample(kept.token, 2.0) }
+        repeat(5) { scale.addSample(kept.token, 2.0, FAR_ENOUGH) }
         feedInTurn(p, 3..4)
         assertEquals(FusionGate.OPEN, p.gate)
         assertEquals(listOf(3, 4), posedFrames(0..4))
@@ -533,7 +533,7 @@ class TrackingPipelineTest {
     @Test
     fun cameraOnlyTracksFramesTheSyncCantGiveImu() {
         val tracker = ScriptedTracker { TrackState.TRACKING to 0 }
-        val scale = MapScale()
+        val scale = MapScale(newDepthScale = ::quickDepthScale)
         val p = pipeline(tracker, ImuSync(waitLimitNs = 10 * ms), scale = scale, generation = scale.restart())
         // No IMU at all: each frame times out in the sync, and is tracked anyway.
         for (i in 0..2) {

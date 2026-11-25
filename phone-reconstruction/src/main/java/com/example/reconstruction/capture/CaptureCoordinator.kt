@@ -52,6 +52,7 @@ import com.example.reconstruction.session.SessionController
 import com.example.reconstruction.session.SessionState
 import com.example.reconstruction.session.TrackingMonitor
 import com.example.reconstruction.settings.ReconSettings
+import com.example.reconstruction.tracking.DepthScale
 import com.example.reconstruction.tracking.DepthScaleHold
 import com.example.reconstruction.tracking.FusionGate
 import com.example.reconstruction.tracking.MapMerge
@@ -189,6 +190,7 @@ class CaptureCoordinator(
     private val findCalibration: (deviceId: String, width: Int, height: Int) -> Calibration? = { _, _, _ -> null },
     private val onTrackResult: (ptsUs: Long, result: TrackResult) -> Unit = { _, _ -> },
     private val logging: CaptureLogging = CaptureLogging({ null }, nanoClock, OffsetDateTime::now, appVersion),
+    private val depthScaleFactory: () -> DepthScale = ::DepthScale,
 ) : InputListener, Closeable {
 
     /** How saving the model has got to, for the Done screen. */
@@ -908,7 +910,7 @@ class CaptureCoordinator(
         val trackingMode: TrackingMode? = plan?.mode
 
         /** Camera-only: the map the model is built in, and its depth scale. */
-        val mapScale: MapScale? = if (trackingMode == TrackingMode.CAMERA) MapScale(logging::onScaleSettled, logging::onCarryover) else null
+        val mapScale: MapScale? = if (trackingMode == TrackingMode.CAMERA) MapScale(logging::onScaleSettled, logging::onCarryover, depthScaleFactory) else null
 
         /** The tracker's up direction, once it has tracked. */
         @Volatile var trackerWorldUp: Vec3? = null
@@ -932,7 +934,7 @@ class CaptureCoordinator(
                 queueAll = autostart, listener = this,
                 // Camera-only poses take their scale from the depth, so aligning the depth to them would be circular.
                 alignment = if (mapScale == null) alignmentFactory(pinhole) else null,
-                hold = mapScale?.let(::DepthScaleHold),
+                hold = mapScale?.let { DepthScaleHold(it, onSample = logging::onScaleSample) },
             )
         } catch (e: RuntimeException) {
             fusion.close()

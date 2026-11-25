@@ -30,6 +30,9 @@ enum class FusionGate { OPEN, PAUSED_LOST, PAUSED_NEW_MAP, WAITING_INIT }
  *   ([MapScale.startCarryoverCheck], fix round 2): meanwhile the gate is WAITING_INIT and the scale is being
  *   measured, as before it first settled; if the check fails, the gate is PAUSED_NEW_MAP for good. If the
  *   tracker couldn't keep the frame, the gate is PAUSED_NEW_MAP for good, as after a reset.
+ * - With the camera only, while the settled scale is uncertain ([MapScale.scaleUncertain]: its latest samples
+ *   disagree with it), the gate is WAITING_INIT and the scale is being measured, as during a carry-over
+ *   check, until agreeing samples restore it.
  * - [pausedForGood] says the gate can never open again (a reset in place, a frame that couldn't be kept,
  *   or a policy made [pausedForGood]); the screen then says to press Stop to save. [firstMap] is the map
  *   whose frame the tracker must keep.
@@ -144,7 +147,7 @@ class TrackingPolicy(pausedForGood: Boolean = false, private val scale: MapScale
                 // The carried map's samples disagreed with its scale: nothing more is fused in it.
                 firstMapReset = true
                 gate = FusionGate.PAUSED_NEW_MAP
-            } else if (scale.checkingCarryover && gate == FusionGate.OPEN) {
+            } else if ((scale.checkingCarryover || scale.scaleUncertain) && gate == FusionGate.OPEN) {
                 gate = FusionGate.WAITING_INIT
                 measuringScale = true
             }
