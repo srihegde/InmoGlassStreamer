@@ -1,4 +1,4 @@
-# InmoGlassStreamer
+# 3DRecon: Real-Time 3D Reconstruction and Visiualization in AR
 
 Streams video and motion data from Inmo Air 2 smart glasses to an Android phone over Bluetooth. The phone
 reconstructs a 3D point cloud of the room (ORB-SLAM3 tracking plus Metric3D depth) and sends it back to the
